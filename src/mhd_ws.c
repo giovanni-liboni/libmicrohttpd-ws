@@ -457,6 +457,8 @@ process_input (struct mhd_ws_conn *conn)
     uint64_t len;
     bool fin, discard;
     int op, i;
+    const uint8_t *data;
+    size_t data_len;
 
     if (avail < 2)
     {
@@ -534,19 +536,30 @@ process_input (struct mhd_ws_conn *conn)
 
     if (OP_CONT != op)
       conn->msg_op = op;
-    if (len > 0)
+    if (fin && (0 == conn->msg_len))
     {
-      uint8_t *grown = realloc (conn->msg, conn->msg_len + (size_t) len);
-
-      if (NULL == grown) { ret = MHD_WS_CLOSE_INTERNAL_ERROR; break; }
-      conn->msg = grown;
-      memcpy (conn->msg + conn->msg_len, p, (size_t) len);
-      conn->msg_len += (size_t) len;
+      /* whole message in one frame (the common case): no copy */
+      data = p;
+      data_len = (size_t) len;
     }
-    if (! fin)
-      continue;
+    else
+    {
+      if (len > 0)
+      {
+        uint8_t *grown = realloc (conn->msg, conn->msg_len + (size_t) len);
 
-    if ( (OP_TEXT == conn->msg_op) && (! utf8_valid (conn->msg, conn->msg_len)) )
+        if (NULL == grown) { ret = MHD_WS_CLOSE_INTERNAL_ERROR; break; }
+        conn->msg = grown;
+        memcpy (conn->msg + conn->msg_len, p, (size_t) len);
+        conn->msg_len += (size_t) len;
+      }
+      if (! fin)
+        continue;
+      data = conn->msg;
+      data_len = conn->msg_len;
+    }
+
+    if ( (OP_TEXT == conn->msg_op) && (! utf8_valid (data, data_len)) )
     { ret = MHD_WS_CLOSE_INVALID_PAYLOAD; break; }
     /* after our Close, incoming data is discarded (RFC 6455, 5.5.1) */
     pthread_mutex_lock (&ws->lock);
@@ -555,16 +568,18 @@ process_input (struct mhd_ws_conn *conn)
     if (! discard)
       conn->on_message (conn->cls, conn,
                         (OP_TEXT == conn->msg_op) ? MHD_WS_TEXT : MHD_WS_BINARY,
-                        (NULL != conn->msg) ? (const void *) conn->msg
-                                            : (const void *) "",
-                        conn->msg_len);
+                        (NULL != data) ? (const void *) data : (const void *) "",
+                        data_len);
     free (conn->msg);
     conn->msg = NULL;
     conn->msg_len = 0;
     conn->msg_op = 0;
   }
-  memmove (conn->rbuf, conn->rbuf + off, conn->rlen - off);
-  conn->rlen -= off;
+  if (off > 0)
+  {
+    memmove (conn->rbuf, conn->rbuf + off, conn->rlen - off);
+    conn->rlen -= off;
+  }
   return ret;
 }
 
@@ -573,8 +588,24 @@ process_input (struct mhd_ws_conn *conn)
 static void
 consume (struct mhd_ws_conn *conn)
 {
-  uint16_t code = process_input (conn);
+  uint16_t code;
 
+  /* re-parsing a frame that cannot be complete yet would make a large frame
+     arriving in small pieces cost O(n^2) */
+  if (conn->rlen < conn->rneed)
+    return;
+  code = process_input (conn);
+  /* give back the memory of a large frame once it is consumed */
+  if ( (conn->rcap > 2 * READ_CHUNK) && (conn->rlen <= READ_CHUNK) )
+  {
+    uint8_t *small = realloc (conn->rbuf, READ_CHUNK);
+
+    if (NULL != small)
+    {
+      conn->rbuf = small;
+      conn->rcap = READ_CHUNK;
+    }
+  }
   if (0 == code)
     return;
   conn->input_done = true;
@@ -677,7 +708,8 @@ update_state_locked (struct mhd_ws_conn *conn, uint64_t now)
 {
   if (conn->dead)
     return false;
-  if ( (NULL != conn->qhead) && (now - conn->last_progress >= SEND_TIMEOUT_MS) )
+  /* no subtraction: last_progress (set by enqueue) may be later than now */
+  if ( (NULL != conn->qhead) && (now >= conn->last_progress + SEND_TIMEOUT_MS) )
     return false; /* client stopped reading */
   if (conn->ws->stopping && (now >= conn->ws->stop_deadline))
     return false;
