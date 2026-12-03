@@ -41,8 +41,7 @@ now_us (void)
 }
 
 
-/* echo; "bcast" is broadcast to everybody; "bye" makes the server close;
-   "flood" broadcasts FLOOD_MSGS big messages */
+/* echo; "bcast" is broadcast to everybody; "bye" makes the server close */
 static void
 on_message (void *cls, struct mhd_ws_conn *conn, enum mhd_ws_type type,
             const void *data, size_t len)
@@ -62,21 +61,6 @@ on_message (void *cls, struct mhd_ws_conn *conn, enum mhd_ws_type type,
     static uint8_t big[3 * 1024 * 1024];
 
     (void) mhd_ws_send (conn, MHD_WS_BINARY, big, sizeof (big));
-  }
-  else if ( (5 == len) && (0 == memcmp (data, "flood", 5)) )
-  {
-    int i;
-
-    for (i = 0; i < FLOOD_MSGS; i++)
-    {
-      long t0 = now_us (), dt;
-
-      (void) mhd_ws_broadcast (ws, MHD_WS_BINARY, flood_payload, FLOOD_SIZE);
-      dt = now_us () - t0;
-      if (dt > flood_max_us)
-        flood_max_us = dt;
-      usleep (1000); /* paced: a reading client keeps up, a stalled one cannot */
-    }
   }
   else if ( (5 == len) && (0 == memcmp (data, "bcast", 5)) )
     (void) mhd_ws_broadcast (ws, type, data, len);
@@ -423,6 +407,10 @@ test_server_close_and_broadcast (void)
   size_t n;
   int a = open_ws (), b = open_ws ();
 
+  /* MHD sends the 101 before the upgrade handler runs: an echo proves b is
+     registered, otherwise it can miss the broadcast */
+  send_frame (b, 1, 1, "x", 1);
+  CHECK (1 == recv_frame (b, buf, &n));
   send_frame (a, 1, 1, "bcast", 5);
   CHECK (1 == recv_frame (a, buf, &n) && 5 == n);
   CHECK (1 == recv_frame (b, buf, &n) && 5 == n);
@@ -458,6 +446,7 @@ test_slow_client_is_dropped (void)
   pthread_t t;
   int slow = open_ws_rcvbuf (4096), fast = open_ws ();
   int fast_arg = fast, before = closed_now ();
+  int i;
 
   /* make sure both are registered before the flood */
   send_frame (slow, 1, 1, "x", 1);
@@ -465,8 +454,19 @@ test_slow_client_is_dropped (void)
   send_frame (fast, 1, 1, "x", 1);
   CHECK (1 == recv_frame (fast, buf, &n));
 
+  /* the application produces from its own thread (callbacks run on the
+     library's I/O thread and must not block it); slow never reads again */
   pthread_create (&t, NULL, &fast_reader, &fast_arg);
-  send_frame (fast, 1, 1, "flood", 5);  /* slow never reads again */
+  for (i = 0; i < FLOOD_MSGS; i++)
+  {
+    long t0 = now_us (), dt;
+
+    (void) mhd_ws_broadcast (ws, MHD_WS_BINARY, flood_payload, FLOOD_SIZE);
+    dt = now_us () - t0;
+    if (dt > flood_max_us)
+      flood_max_us = dt;
+    usleep (1000); /* paced: a reading client keeps up, a stalled one cannot */
+  }
   pthread_join (t, NULL);
 
   CHECK (FLOOD_MSGS == fast_arg);       /* the healthy client got everything */

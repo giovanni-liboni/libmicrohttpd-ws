@@ -19,9 +19,11 @@
  *     return mhd_ws_upgrade();
  *  4. call mhd_ws_server_destroy() BEFORE MHD_stop_daemon().
  *
- * Every WebSocket connection gets a reader thread (the callbacks run on it) and
- * a writer thread. mhd_ws_send(), mhd_ws_broadcast() and mhd_ws_close() only
- * queue frames, never block on the network, and can be called from any thread.
+ * Each mhd_ws_server has one I/O thread that serves all its connections with
+ * poll(). The callbacks run on that thread: they must not block, or every
+ * connection waits (hand slow work to your own threads).
+ * mhd_ws_send(), mhd_ws_broadcast() and mhd_ws_close() only queue frames,
+ * never block on the network, and can be called from any thread.
  *
  * Limits: a connection with more than 4 MiB waiting to be sent is too slow and
  * is dropped; a write that makes no progress for 30 s drops the connection;
@@ -66,7 +68,7 @@ struct mhd_ws_server;
 struct mhd_ws_conn;
 
 /**
- * Called on the connection's reader thread for every complete message.
+ * Called on the server's I/O thread for every complete message.
  * Text messages are already validated as UTF-8.
  * @a data is only valid during the call.
  */
@@ -78,7 +80,7 @@ typedef void
                      size_t len);
 
 /**
- * Called exactly once when the connection is gone, on its reader thread.
+ * Called exactly once when the connection is gone, on the server's I/O thread.
  * After it returns, @a conn must not be used anymore; free @a cls here if needed.
  */
 typedef void
@@ -96,8 +98,9 @@ struct mhd_ws_server *
 mhd_ws_server_create (size_t max_message_size);
 
 /**
- * Close every open connection (code 1001, unsent data is dropped), wait for
- * their threads to finish, and free the registry. Call it before MHD_stop_daemon().
+ * Close every open connection (code 1001, unsent data is dropped; at most 5 s),
+ * stop the I/O thread, and free the registry. Call it before MHD_stop_daemon(),
+ * and never from a callback.
  */
 void
 mhd_ws_server_destroy (struct mhd_ws_server *ws);
@@ -139,6 +142,8 @@ mhd_ws_send (struct mhd_ws_conn *conn,
 
 /**
  * Queue one message for every open connection; the frame is built once.
+ * A client counts as open once its upgrade handler ran, which libmicrohttpd does
+ * just after sending the 101: a client that only just connected may miss it.
  * Thread-safe, never blocks on the network.
  * @return the number of connections it was queued for
  */
