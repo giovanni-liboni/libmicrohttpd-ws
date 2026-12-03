@@ -43,10 +43,11 @@ mime_type (const char *path)
 
 
 static void
-echo (void *cls, struct mhd_ws_conn *conn, enum mhd_ws_type type,
+echo (void *cls, struct mhd_ws_conn *conn, void *req_cls, enum mhd_ws_type type,
       const void *data, size_t len)
 {
   (void) cls;
+  (void) req_cls;
   (void) mhd_ws_send (conn, type, data, len);
 }
 
@@ -116,7 +117,7 @@ handle_request (void *cls, struct MHD_Connection *connection,
   (void) req_cls;
 
   if (mhd_ws_is_upgrade_request (connection, method))
-    return mhd_ws_upgrade (ws, connection, &echo, NULL, NULL);
+    return mhd_ws_upgrade (ws, connection);
   if ( (0 != strcmp (method, MHD_HTTP_METHOD_GET)) &&
        (0 != strcmp (method, MHD_HTTP_METHOD_HEAD)) )
     return MHD_NO;
@@ -139,7 +140,7 @@ main (int argc, char *const *argv)
     perror ("web root");
     return 1;
   }
-  ws = mhd_ws_server_create (NULL); /* default limits */
+  ws = mhd_ws_server_create (&echo, NULL, NULL, NULL); /* default limits */
   if (NULL == ws)
     return 1;
   daemon = MHD_start_daemon (MHD_ALLOW_UPGRADE | MHD_USE_AUTO
@@ -150,14 +151,15 @@ main (int argc, char *const *argv)
   if (NULL == daemon)
   {
     fprintf (stderr, "cannot start the daemon on port %s\n", argv[1]);
-    mhd_ws_server_destroy (ws);
+    mhd_ws_server_destroy (ws); /* no daemon ran: nothing can be in flight */
     return 1;
   }
   printf ("Serving %s on http://localhost:%s - press Enter to stop\n",
           www_root, argv[1]);
   (void) getc (stdin);
 
-  mhd_ws_server_destroy (ws); /* before MHD_stop_daemon */
+  mhd_ws_server_shutdown (ws); /* before MHD_stop_daemon */
   MHD_stop_daemon (daemon);
+  mhd_ws_server_destroy (ws);  /* after it */
   return 0;
 }
