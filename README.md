@@ -122,9 +122,12 @@ int main (void)
 }
 ```
 
-Every WebSocket connection runs on its own thread, and the callbacks are called on it.
-`mhd_ws_send`, `mhd_ws_broadcast` and `mhd_ws_close` can be called from any thread, as long as the connection's
-close callback has not returned yet. The full API is documented in [`include/mhd_ws.h`](include/mhd_ws.h).
+Every WebSocket connection has a reader thread, which calls the callbacks, and a writer thread.
+`mhd_ws_send`, `mhd_ws_broadcast` and `mhd_ws_close` only queue frames: they never block on the network and can be
+called from any thread, as long as the connection's close callback has not returned yet.
+
+Limits per connection: more than 4 MiB waiting to be sent drops the client as too slow; a write that makes no
+progress for 30 s drops it; after the server sends Close, the client has 5 s to answer. The full API is documented in [`include/mhd_ws.h`](include/mhd_ws.h).
 
 ### Migrating from the 0.9.26 fork
 

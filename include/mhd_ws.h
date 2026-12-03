@@ -19,8 +19,13 @@
  *     return mhd_ws_upgrade();
  *  4. call mhd_ws_server_destroy() BEFORE MHD_stop_daemon().
  *
- * Every WebSocket connection gets its own reader thread; the callbacks run on it.
- * mhd_ws_send(), mhd_ws_broadcast() and mhd_ws_close() can be called from any thread.
+ * Every WebSocket connection gets a reader thread (the callbacks run on it) and
+ * a writer thread. mhd_ws_send(), mhd_ws_broadcast() and mhd_ws_close() only
+ * queue frames, never block on the network, and can be called from any thread.
+ *
+ * Limits: a connection with more than 4 MiB waiting to be sent is too slow and
+ * is dropped; a write that makes no progress for 30 s drops the connection;
+ * after the server sends Close, the client has 5 s to answer.
  */
 #ifndef MHD_WS_H
 #define MHD_WS_H
@@ -91,8 +96,8 @@ struct mhd_ws_server *
 mhd_ws_server_create (size_t max_message_size);
 
 /**
- * Close every open connection (code 1001), wait for their threads to finish,
- * and free the registry. Call it before MHD_stop_daemon().
+ * Close every open connection (code 1001, unsent data is dropped), wait for
+ * their threads to finish, and free the registry. Call it before MHD_stop_daemon().
  */
 void
 mhd_ws_server_destroy (struct mhd_ws_server *ws);
@@ -122,8 +127,9 @@ mhd_ws_upgrade (struct mhd_ws_server *ws,
                 void *cls);
 
 /**
- * Send one message as a single frame. Thread-safe.
- * @return 0 on success, -1 if the connection is closing or the write failed
+ * Queue one message, sent as a single frame. Thread-safe, never blocks on the network.
+ * @return 0 if queued; -1 if the connection is closing or gone, out of memory,
+ *         or its queue is full (the connection is then dropped as too slow)
  */
 int
 mhd_ws_send (struct mhd_ws_conn *conn,
@@ -132,8 +138,9 @@ mhd_ws_send (struct mhd_ws_conn *conn,
              size_t len);
 
 /**
- * Send one message to every open connection. Thread-safe.
- * @return the number of connections that received it
+ * Queue one message for every open connection; the frame is built once.
+ * Thread-safe, never blocks on the network.
+ * @return the number of connections it was queued for
  */
 int
 mhd_ws_broadcast (struct mhd_ws_server *ws,
@@ -142,8 +149,9 @@ mhd_ws_broadcast (struct mhd_ws_server *ws,
                   size_t len);
 
 /**
- * Start the closing handshake: send a Close frame with @a code.
- * The close callback runs once the client answers or the socket drops.
+ * Start the closing handshake: queue a Close frame with @a code after the
+ * messages already queued. Nothing is sent after it. The close callback runs
+ * once the client answers, after at most 5 s, or when the socket drops.
  * @return 0 on success, -1 if already closing
  */
 int

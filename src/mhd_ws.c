@@ -7,9 +7,13 @@
  * @file mhd_ws.c
  * @brief RFC 6455 server on top of the libmicrohttpd >= 1.0 upgrade API.
  *
- * Design (same as the original 0.9.26 fork): one reader thread per WebSocket,
- * blocking socket, callbacks on that thread, a mutex per connection for writes.
- * Locking order: server lock, then a connection's send lock.
+ * Design: two threads per WebSocket on a blocking socket.
+ *  - reader: parses frames, runs the callbacks, owns the teardown;
+ *  - writer: drains the connection's send queue.
+ * Sending only enqueues, so a slow client never blocks other connections.
+ * Frames are built once and shared (refcounted) by every queue they are in.
+ * Locking order: server lock, then a connection's lock. Nobody holds a lock
+ * while doing socket I/O.
  */
 #include "mhd_ws.h"
 #include "sha1.h"
@@ -17,6 +21,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -31,7 +36,13 @@
 
 #define WS_GUID "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 #define DEFAULT_MAX_MESSAGE (16u * 1024 * 1024)
+/* a write that makes no progress for this long drops the connection */
 #define SEND_TIMEOUT_SEC 30
+/* bytes waiting in one connection's queue before it is dropped as too slow;
+   a single message bigger than this is still accepted into an empty queue */
+#define MAX_QUEUE_BYTES (4u * 1024 * 1024)
+/* how long to wait for the client's Close answer after ours */
+#define CLOSE_TIMEOUT_SEC 5
 
 /* internal marker: answer a Close frame that had no status code with an empty Close */
 #define CLOSE_EMPTY 1005
@@ -65,8 +76,33 @@ struct mhd_ws_conn
   mhd_ws_message_cb on_message;
   mhd_ws_close_cb on_close;
   void *cls;
-  pthread_mutex_t send_lock;
-  bool close_sent;        /* guarded by send_lock */
+  pthread_t writer;
+
+  /* everything below is guarded by lock */
+  pthread_mutex_t lock;
+  pthread_cond_t cond;    /* queue changed, or a state flag changed */
+  struct qnode *qhead, *qtail;
+  size_t queued_bytes;    /* frames waiting in the queue */
+  size_t inflight_bytes;  /* frame the writer is sending right now */
+  bool close_queued;      /* a Close is queued or sent: nothing else is accepted */
+  bool hard_close;        /* server stopping: drop the socket right after the Close */
+  bool reader_done;       /* reader left the frame loop */
+  bool dead;              /* socket shut down, queue discarded */
+};
+
+/* A complete frame, shared by every queue it is in. */
+struct frame
+{
+  atomic_uint refs;
+  int op;
+  size_t len;
+  uint8_t data[];
+};
+
+struct qnode
+{
+  struct qnode *next;
+  struct frame *frame;
 };
 
 struct upgrade_req
@@ -183,74 +219,239 @@ send_all (MHD_socket sock, const uint8_t *p, size_t n)
 }
 
 
-/* Caller holds conn->send_lock. Server frames are never masked. */
-static int
-send_frame_locked (struct mhd_ws_conn *conn, int op,
-                   const void *data, size_t len)
+/* Build a server frame (never masked). NULL on out of memory. */
+static struct frame *
+frame_new (int op, const void *data, size_t len)
 {
-  uint8_t h[10];
-  size_t hl;
+  struct frame *f;
+  size_t hl = (len <= 125) ? 2 : (len <= 0xFFFF) ? 4 : 10;
   int i;
 
-  if (conn->close_sent)
-    return -1;
-  h[0] = (uint8_t) (0x80 | op);
-  if (len <= 125) { h[1] = (uint8_t) len; hl = 2; }
-  else if (len <= 0xFFFF)
+  if (len > SIZE_MAX - sizeof (*f) - hl)
+    return NULL;
+  f = malloc (sizeof (*f) + hl + len);
+  if (NULL == f)
+    return NULL;
+  atomic_init (&f->refs, 1);
+  f->op = op;
+  f->len = hl + len;
+  f->data[0] = (uint8_t) (0x80 | op);
+  if (2 == hl)
+    f->data[1] = (uint8_t) len;
+  else if (4 == hl)
   {
-    h[1] = 126; h[2] = (uint8_t) (len >> 8); h[3] = (uint8_t) len; hl = 4;
+    f->data[1] = 126;
+    f->data[2] = (uint8_t) (len >> 8);
+    f->data[3] = (uint8_t) len;
   }
   else
   {
-    h[1] = 127;
+    f->data[1] = 127;
     for (i = 0; i < 8; i++)
-      h[2 + i] = (uint8_t) ((uint64_t) len >> (56 - 8 * i));
-    hl = 10;
+      f->data[2 + i] = (uint8_t) ((uint64_t) len >> (56 - 8 * i));
   }
-  if (0 != send_all (conn->sock, h, hl))
+  if (len > 0)
+    memcpy (f->data + hl, data, len);
+  return f;
+}
+
+
+static void
+frame_unref (struct frame *f)
+{
+  if (1 == atomic_fetch_sub (&f->refs, 1))
+    free (f);
+}
+
+
+static struct frame *
+close_frame_new (uint16_t code)
+{
+  uint8_t body[2] = { (uint8_t) (code >> 8), (uint8_t) code };
+
+  return frame_new (OP_CLOSE, body, (CLOSE_EMPTY == code) ? 0 : 2);
+}
+
+
+static void
+discard_queue_locked (struct mhd_ws_conn *conn)
+{
+  while (NULL != conn->qhead)
+  {
+    struct qnode *n = conn->qhead;
+
+    conn->qhead = n->next;
+    frame_unref (n->frame);
+    free (n);
+  }
+  conn->qtail = NULL;
+  conn->queued_bytes = 0;
+}
+
+
+/* Give up on the connection: both threads see EOF/errors and finish. */
+static void
+kill_locked (struct mhd_ws_conn *conn)
+{
+  if (conn->dead)
+    return;
+  conn->dead = true;
+  discard_queue_locked (conn);
+  (void) shutdown (conn->sock, SHUT_RDWR);
+  pthread_cond_broadcast (&conn->cond);
+}
+
+
+/**
+ * Queue a frame for the writer. A Close frame is the last one accepted.
+ * A connection whose queue is over MAX_QUEUE_BYTES is too slow: it is dropped.
+ * @return 0 if queued, -1 otherwise
+ */
+static int
+enqueue_locked (struct mhd_ws_conn *conn, struct frame *f)
+{
+  struct qnode *n;
+  size_t pending;
+
+  if (conn->close_queued || conn->dead)
     return -1;
-  return (len > 0) ? send_all (conn->sock, data, len) : 0;
+  pending = conn->queued_bytes + conn->inflight_bytes; /* sizes of allocated frames: no overflow */
+  /* no subtraction from the cap: pending may already exceed it (one big message) */
+  if ( (OP_CLOSE != f->op) && (pending > 0) &&
+       ( (pending >= MAX_QUEUE_BYTES) || (f->len > MAX_QUEUE_BYTES - pending) ) )
+  {
+    kill_locked (conn);
+    return -1;
+  }
+  n = malloc (sizeof (*n));
+  if (NULL == n)
+    return -1;
+  atomic_fetch_add (&f->refs, 1);
+  n->frame = f;
+  n->next = NULL;
+  if (NULL != conn->qtail)
+    conn->qtail->next = n;
+  else
+    conn->qhead = n;
+  conn->qtail = n;
+  conn->queued_bytes += f->len;
+  if (OP_CLOSE == f->op)
+    conn->close_queued = true;
+  pthread_cond_broadcast (&conn->cond);
+  return 0;
 }
 
 
 static int
-send_frame (struct mhd_ws_conn *conn, int op, const void *data, size_t len)
+enqueue (struct mhd_ws_conn *conn, struct frame *f)
 {
   int ret;
 
-  pthread_mutex_lock (&conn->send_lock);
-  ret = send_frame_locked (conn, op, data, len);
-  pthread_mutex_unlock (&conn->send_lock);
+  pthread_mutex_lock (&conn->lock);
+  ret = enqueue_locked (conn, f);
+  pthread_mutex_unlock (&conn->lock);
   return ret;
 }
 
 
-/* Send a Close frame once; after it no other frame is sent. */
+/* Queue a Close frame (no-op if one is already queued). */
 static int
-send_close (struct mhd_ws_conn *conn, uint16_t code)
+enqueue_close_locked (struct mhd_ws_conn *conn, uint16_t code)
 {
-  uint8_t body[2] = { (uint8_t) (code >> 8), (uint8_t) code };
+  struct frame *f;
   int ret;
 
-  pthread_mutex_lock (&conn->send_lock);
-  /* fails with -1 if a Close was already sent */
-  ret = send_frame_locked (conn, OP_CLOSE, body,
-                           (CLOSE_EMPTY == code) ? 0 : 2);
-  conn->close_sent = true;
-  pthread_mutex_unlock (&conn->send_lock);
+  if (conn->close_queued || conn->dead)
+    return -1;
+  f = close_frame_new (code);
+  if (NULL == f)
+  {
+    kill_locked (conn); /* cannot close cleanly: drop it */
+    return -1;
+  }
+  ret = enqueue_locked (conn, f);
+  frame_unref (f);
   return ret;
 }
 
 
 static bool
-close_sent (struct mhd_ws_conn *conn)
+close_queued (struct mhd_ws_conn *conn)
 {
   bool v;
 
-  pthread_mutex_lock (&conn->send_lock);
-  v = conn->close_sent;
-  pthread_mutex_unlock (&conn->send_lock);
+  pthread_mutex_lock (&conn->lock);
+  v = conn->close_queued;
+  pthread_mutex_unlock (&conn->lock);
   return v;
+}
+
+
+/* Wait for the reader to finish, at most CLOSE_TIMEOUT_SEC; caller holds lock. */
+static void
+wait_close_reply_locked (struct mhd_ws_conn *conn)
+{
+  struct timeval now;
+  struct timespec deadline;
+
+  gettimeofday (&now, NULL);
+  deadline.tv_sec = now.tv_sec + CLOSE_TIMEOUT_SEC;
+  deadline.tv_nsec = (long) now.tv_usec * 1000;
+  while (! conn->reader_done && ! conn->dead && ! conn->hard_close)
+    if (ETIMEDOUT == pthread_cond_timedwait (&conn->cond, &conn->lock, &deadline))
+      break;
+  if (! conn->reader_done)
+    kill_locked (conn);
+}
+
+
+/* Writer thread: sends queued frames in order; nothing is sent after a Close. */
+static void *
+writer (void *arg)
+{
+  struct mhd_ws_conn *conn = arg;
+
+  pthread_mutex_lock (&conn->lock);
+  for (;;)
+  {
+    struct qnode *n;
+    bool ok, is_close;
+
+    while ( (NULL == conn->qhead) && ! conn->reader_done && ! conn->dead)
+      pthread_cond_wait (&conn->cond, &conn->lock);
+    if (conn->dead || (NULL == conn->qhead))
+      break;
+    n = conn->qhead;
+    conn->qhead = n->next;
+    if (NULL == conn->qhead)
+      conn->qtail = NULL;
+    conn->queued_bytes -= n->frame->len;
+    conn->inflight_bytes = n->frame->len; /* still counts toward the cap */
+    pthread_mutex_unlock (&conn->lock);
+
+    is_close = (OP_CLOSE == n->frame->op);
+    ok = (0 == send_all (conn->sock, n->frame->data, n->frame->len));
+    frame_unref (n->frame);
+    free (n);
+
+    pthread_mutex_lock (&conn->lock);
+    conn->inflight_bytes = 0;
+    if (! ok)
+    {
+      kill_locked (conn);
+      break;
+    }
+    if (is_close)
+    {
+      if (conn->hard_close)
+        kill_locked (conn);
+      else
+        wait_close_reply_locked (conn);
+      break;
+    }
+  }
+  pthread_mutex_unlock (&conn->lock);
+  return NULL;
 }
 
 
@@ -367,7 +568,15 @@ read_loop (struct mhd_ws_conn *conn)
       if (0 != rd (conn, pl, (size_t) len)) { ret = 0; break; }
       unmask (pl, (size_t) len, mask);
       if (OP_PING == op)
-        (void) send_frame (conn, OP_PONG, pl, (size_t) len);
+      {
+        struct frame *pong = frame_new (OP_PONG, pl, (size_t) len);
+
+        if (NULL != pong)
+        {
+          (void) enqueue (conn, pong);
+          frame_unref (pong);
+        }
+      }
       if (OP_CLOSE == op)
       {
         ret = close_reply (pl, (size_t) len);
@@ -406,7 +615,7 @@ read_loop (struct mhd_ws_conn *conn)
     if ( (OP_TEXT == msg_op) && (! utf8_valid (msg, msg_len)) )
     { ret = MHD_WS_CLOSE_INVALID_PAYLOAD; break; }
     /* after our Close, incoming data is discarded (RFC 6455, 5.5.1) */
-    if (! close_sent (conn))
+    if (! close_queued (conn))
       conn->on_message (conn->cls, conn,
                         (OP_TEXT == msg_op) ? MHD_WS_TEXT : MHD_WS_BINARY,
                         (NULL != msg) ? (const void *) msg : (const void *) "",
@@ -461,14 +670,25 @@ reader (void *arg)
 {
   struct mhd_ws_conn *conn = arg;
   struct mhd_ws_server *ws = conn->ws;
-  uint16_t code;
+  bool writer_started;
+  uint16_t code = 0;
 
-  code = read_loop (conn);
+  writer_started = (0 == pthread_create (&conn->writer, NULL, &writer, conn));
+  if (writer_started)
+    code = read_loop (conn);
+
+  pthread_mutex_lock (&conn->lock);
+  if (! writer_started)
+    kill_locked (conn);
+  else if (0 != code)
+    (void) enqueue_close_locked (conn, code);
+  conn->reader_done = true;
+  pthread_cond_broadcast (&conn->cond);
+  pthread_mutex_unlock (&conn->lock);
+  if (writer_started)
+    pthread_join (conn->writer, NULL); /* flushes the queue up to the Close */
   if (0 != code)
-  {
-    (void) send_close (conn, code);
     drain (conn);
-  }
   if (NULL != conn->on_close)
     conn->on_close (conn->cls, conn);
 
@@ -486,7 +706,9 @@ reader (void *arg)
   pthread_cond_broadcast (&ws->idle);
   pthread_mutex_unlock (&ws->lock);   /* ws may be freed by destroy after this */
 
-  pthread_mutex_destroy (&conn->send_lock);
+  discard_queue_locked (conn); /* both threads are gone: no lock needed */
+  pthread_cond_destroy (&conn->cond);
+  pthread_mutex_destroy (&conn->lock);
   free (conn->extra);
   free (conn);
   return NULL;
@@ -505,7 +727,7 @@ setup_socket (MHD_socket sock)
     (void) fcntl (sock, F_SETFL, flags & ~O_NONBLOCK);
   /* these may fail on non-TCP sockets (e.g. HTTPS socketpair): harmless */
   (void) setsockopt (sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof (one));
-  /* a client that stops reading must not block senders (and broadcast) forever */
+  /* a client that stops reading must not keep the writer thread forever */
   (void) setsockopt (sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof (tv));
 #ifdef SO_NOSIGPIPE
   (void) setsockopt (sock, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof (one));
@@ -554,8 +776,15 @@ on_upgraded (void *cls,
       free (conn);
       conn = NULL;
     }
-    else if (0 != pthread_mutex_init (&conn->send_lock, NULL))
+    else if (0 != pthread_mutex_init (&conn->lock, NULL))
     {
+      free (conn->extra);
+      free (conn);
+      conn = NULL;
+    }
+    else if (0 != pthread_cond_init (&conn->cond, NULL))
+    {
+      pthread_mutex_destroy (&conn->lock);
       free (conn->extra);
       free (conn);
       conn = NULL;
@@ -597,7 +826,8 @@ on_upgraded (void *cls,
     (void) send (sock, going_away, sizeof (going_away), MSG_NOSIGNAL);
     if (NULL != conn)
     {
-      pthread_mutex_destroy (&conn->send_lock);
+      pthread_cond_destroy (&conn->cond);
+      pthread_mutex_destroy (&conn->lock);
       free (conn->extra);
       free (conn);
     }
@@ -670,6 +900,28 @@ mhd_ws_server_create (size_t max_message_size)
 }
 
 
+static void
+wait_idle_or_kill_locked (struct mhd_ws_server *ws)
+{
+  struct timeval now;
+  struct timespec deadline;
+  struct mhd_ws_conn *c;
+
+  gettimeofday (&now, NULL);
+  deadline.tv_sec = now.tv_sec + CLOSE_TIMEOUT_SEC;
+  deadline.tv_nsec = (long) now.tv_usec * 1000;
+  while (ws->count > 0)
+    if (ETIMEDOUT == pthread_cond_timedwait (&ws->idle, &ws->lock, &deadline))
+      break;
+  for (c = ws->head; NULL != c; c = c->next)
+  {
+    pthread_mutex_lock (&c->lock);
+    kill_locked (c); /* shutdown() makes the blocked send/recv return */
+    pthread_mutex_unlock (&c->lock);
+  }
+}
+
+
 void
 mhd_ws_server_destroy (struct mhd_ws_server *ws)
 {
@@ -682,9 +934,19 @@ mhd_ws_server_destroy (struct mhd_ws_server *ws)
   ws->stopping = true;
   for (c = ws->head; NULL != c; c = c->next)
   {
-    (void) send_close (c, MHD_WS_CLOSE_GOING_AWAY);
-    (void) shutdown (c->sock, SHUT_RDWR); /* wakes the reader thread */
+    /* going away: drop pending data, send 1001 next, then drop the socket */
+    pthread_mutex_lock (&c->lock);
+    if (! c->close_queued)
+      discard_queue_locked (c);
+    c->hard_close = true;
+    /* if a Close was already queued, hard_close makes the writer stop waiting */
+    (void) enqueue_close_locked (c, MHD_WS_CLOSE_GOING_AWAY);
+    pthread_cond_broadcast (&c->cond);
+    pthread_mutex_unlock (&c->lock);
   }
+  /* SO_SNDTIMEO restarts on every partial write, so a client reading a byte at a
+     time could hold a writer (and us) forever: after a grace period, cut it off */
+  wait_idle_or_kill_locked (ws);
   while (ws->count > 0)
     pthread_cond_wait (&ws->idle, &ws->lock);
   /* a 101 still in flight would call on_upgraded later: let it free ws */
@@ -785,10 +1047,18 @@ mhd_ws_send (struct mhd_ws_conn *conn,
              const void *data,
              size_t len)
 {
+  struct frame *f;
+  int ret;
+
   if ( (NULL == conn) || ((NULL == data) && (len > 0)) ||
        ((MHD_WS_TEXT != type) && (MHD_WS_BINARY != type)) )
     return -1;
-  return send_frame (conn, (int) type, data, len);
+  f = frame_new ((int) type, data, len);
+  if (NULL == f)
+    return -1;
+  ret = enqueue (conn, f);
+  frame_unref (f);
+  return ret;
 }
 
 
@@ -799,17 +1069,21 @@ mhd_ws_broadcast (struct mhd_ws_server *ws,
                   size_t len)
 {
   struct mhd_ws_conn *c;
+  struct frame *f;
   int n = 0;
 
-  if (NULL == ws)
+  if ( (NULL == ws) || ((NULL == data) && (len > 0)) ||
+       ((MHD_WS_TEXT != type) && (MHD_WS_BINARY != type)) )
     return 0;
-  /* shortcut: sends one by one under the server lock, so a slow client delays
-     the others by up to SEND_TIMEOUT_SEC; use a per-connection queue if that hurts */
+  f = frame_new ((int) type, data, len); /* built once, shared by all queues */
+  if (NULL == f)
+    return 0;
   pthread_mutex_lock (&ws->lock);
   for (c = ws->head; NULL != c; c = c->next)
-    if (0 == mhd_ws_send (c, type, data, len))
+    if (0 == enqueue (c, f))
       n++;
   pthread_mutex_unlock (&ws->lock);
+  frame_unref (f);
   return n;
 }
 
@@ -818,9 +1092,12 @@ int
 mhd_ws_close (struct mhd_ws_conn *conn,
               uint16_t code)
 {
+  int ret;
+
   if (NULL == conn)
     return -1;
-  /* shortcut: no timeout waiting for the client's Close answer; a client that
-     never answers keeps its thread until TCP drops or the server is destroyed */
-  return send_close (conn, code);
+  pthread_mutex_lock (&conn->lock);
+  ret = enqueue_close_locked (conn, code);
+  pthread_mutex_unlock (&conn->lock);
+  return ret;
 }

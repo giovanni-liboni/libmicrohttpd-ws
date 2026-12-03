@@ -24,13 +24,61 @@ static uint16_t port;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int closed_count;
 
-/* echo; "bcast" is broadcast to everybody; "bye" makes the server close */
+#define FLOOD_MSGS 400
+#define FLOOD_SIZE 65000 /* fits the 16-bit length the test client parses */
+static uint8_t flood_payload[FLOOD_SIZE];
+static long flood_max_us;   /* slowest mhd_ws_broadcast call during the flood */
+static int huge_first, huge_second; /* results of the two sends after "huge" */
+
+
+static long
+now_us (void)
+{
+  struct timeval tv;
+
+  gettimeofday (&tv, NULL);
+  return tv.tv_sec * 1000000L + tv.tv_usec;
+}
+
+
+/* echo; "bcast" is broadcast to everybody; "bye" makes the server close;
+   "flood" broadcasts FLOOD_MSGS big messages */
 static void
 on_message (void *cls, struct mhd_ws_conn *conn, enum mhd_ws_type type,
             const void *data, size_t len)
 {
   (void) cls;
-  if ( (5 == len) && (0 == memcmp (data, "bcast", 5)) )
+  if ( (4 == len) && (0 == memcmp (data, "huge", 4)) )
+  {
+    /* one message above the 4 MiB cap is accepted into an empty queue,
+       but nothing more may be queued behind it */
+    static uint8_t big[5 * 1024 * 1024];
+
+    huge_first = mhd_ws_send (conn, MHD_WS_BINARY, big, sizeof (big));
+    huge_second = mhd_ws_send (conn, MHD_WS_TEXT, "x", 1);
+  }
+  else if ( (4 == len) && (0 == memcmp (data, "fill", 4)) )
+  {
+    static uint8_t big[3 * 1024 * 1024];
+
+    (void) mhd_ws_send (conn, MHD_WS_BINARY, big, sizeof (big));
+  }
+  else if ( (5 == len) && (0 == memcmp (data, "flood", 5)) )
+  {
+    int i;
+
+    for (i = 0; i < FLOOD_MSGS; i++)
+    {
+      long t0 = now_us (), dt;
+
+      (void) mhd_ws_broadcast (ws, MHD_WS_BINARY, flood_payload, FLOOD_SIZE);
+      dt = now_us () - t0;
+      if (dt > flood_max_us)
+        flood_max_us = dt;
+      usleep (1000); /* paced: a reading client keeps up, a stalled one cannot */
+    }
+  }
+  else if ( (5 == len) && (0 == memcmp (data, "bcast", 5)) )
     (void) mhd_ws_broadcast (ws, type, data, len);
   else if ( (3 == len) && (0 == memcmp (data, "bye", 3)) )
     (void) mhd_ws_close (conn, 4000);
@@ -64,12 +112,14 @@ handler (void *cls, struct MHD_Connection *c, const char *url, const char *metho
 /* ---------------- client side ---------------- */
 
 static int
-dial (void)
+dial_rcvbuf (int rcvbuf)
 {
   struct sockaddr_in a;
-  struct timeval tv = { 5, 0 };
+  struct timeval tv = { 10, 0 };
   int s = socket (AF_INET, SOCK_STREAM, 0);
 
+  if (rcvbuf > 0) /* before connect, so the TCP window stays small */
+    setsockopt (s, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof (rcvbuf));
   memset (&a, 0, sizeof (a));
   a.sin_family = AF_INET;
   a.sin_port = htons (port);
@@ -81,6 +131,13 @@ dial (void)
     exit (2);
   }
   return s;
+}
+
+
+static int
+dial (void)
+{
+  return dial_rcvbuf (0);
 }
 
 
@@ -134,14 +191,21 @@ handshake (int s, const char *version, char *resp, size_t resp_size)
 
 
 static int
-open_ws (void)
+open_ws_rcvbuf (int rcvbuf)
 {
   char resp[1024];
-  int s = dial ();
+  int s = dial_rcvbuf (rcvbuf);
 
   handshake (s, "13", resp, sizeof (resp));
   CHECK (0 == strncmp (resp, "HTTP/1.1 101", 12));
   return s;
+}
+
+
+static int
+open_ws (void)
+{
+  return open_ws_rcvbuf (0);
 }
 
 
@@ -207,12 +271,24 @@ expect_close (int s)
 }
 
 
+static int
+closed_now (void)
+{
+  int c;
+
+  pthread_mutex_lock (&lock);
+  c = closed_count;
+  pthread_mutex_unlock (&lock);
+  return c;
+}
+
+
 static void
 wait_closed (int expected)
 {
   int i, c = 0;
 
-  for (i = 0; i < 200; i++)
+  for (i = 0; i < 1000; i++)
   {
     pthread_mutex_lock (&lock);
     c = closed_count;
@@ -359,26 +435,111 @@ test_server_close_and_broadcast (void)
 }
 
 
+/* Reads the whole flood on another thread, like a healthy client would. */
+static void *
+fast_reader (void *arg)
+{
+  static uint8_t buf[FLOOD_SIZE];
+  int s = *(int *) arg, got = 0;
+  size_t n;
+
+  while (got < FLOOD_MSGS && 2 == recv_frame (s, buf, &n) && FLOOD_SIZE == n)
+    got++;
+  *(int *) arg = got;
+  return NULL;
+}
+
+
+static void
+test_slow_client_is_dropped (void)
+{
+  uint8_t buf[16];
+  size_t n;
+  pthread_t t;
+  int slow = open_ws_rcvbuf (4096), fast = open_ws ();
+  int fast_arg = fast, before = closed_now ();
+
+  /* make sure both are registered before the flood */
+  send_frame (slow, 1, 1, "x", 1);
+  CHECK (1 == recv_frame (slow, buf, &n));
+  send_frame (fast, 1, 1, "x", 1);
+  CHECK (1 == recv_frame (fast, buf, &n));
+
+  pthread_create (&t, NULL, &fast_reader, &fast_arg);
+  send_frame (fast, 1, 1, "flood", 5);  /* slow never reads again */
+  pthread_join (t, NULL);
+
+  CHECK (FLOOD_MSGS == fast_arg);       /* the healthy client got everything */
+  wait_closed (before + 1);             /* the slow one was dropped */
+  CHECK (flood_max_us < 200000);        /* and broadcast never waited for it */
+  close (slow);
+
+  send_frame (fast, 1, 8, "\x03\xe8", 2);
+  CHECK (1000 == expect_close (fast));
+  close (fast);
+  wait_closed (before + 2);
+}
+
+
+static void
+test_queue_cap_after_big_message (void)
+{
+  int s = open_ws_rcvbuf (4096), before = closed_now ();
+
+  send_frame (s, 1, 1, "huge", 4);
+  wait_closed (before + 1);
+  CHECK (0 == huge_first);
+  CHECK (-1 == huge_second);
+  close (s);
+}
+
+
+static void
+test_close_timeout (void)
+{
+  uint8_t buf[16];
+  int s = open_ws (), before = closed_now ();
+  long t0;
+
+  send_frame (s, 1, 1, "bye", 3);
+  CHECK (4000 == expect_close (s));     /* ... and never answer it */
+  t0 = now_us ();
+  wait_closed (before + 1);
+  CHECK (now_us () - t0 >= 4000000);    /* waited ~CLOSE_TIMEOUT_SEC (5 s) */
+  CHECK (now_us () - t0 < 8000000);
+  CHECK (0 >= recv (s, buf, sizeof (buf), 0)); /* then dropped the socket */
+  close (s);
+}
+
+
 static void
 test_destroy_closes_open_connections (struct MHD_Daemon *d)
 {
   uint8_t buf[16];
   size_t n;
   int s = open_ws ();
+  int stuck = open_ws_rcvbuf (4096);
   int before;
+  long t0;
 
   /* MHD sends the 101 before the upgrade handler runs: an echo proves the
      connection is registered, so destroy must close it (with on_close) */
   send_frame (s, 1, 1, "ping", 4);
   CHECK (1 == recv_frame (s, buf, &n));
-  pthread_mutex_lock (&lock);
-  before = closed_count;
-  pthread_mutex_unlock (&lock);
-  mhd_ws_server_destroy (ws);           /* must not hang */
+  /* "stuck" never reads a 3 MiB message: its writer blocks in send() */
+  send_frame (stuck, 1, 1, "x", 1);
+  CHECK (1 == recv_frame (stuck, buf, &n));
+  send_frame (stuck, 1, 1, "fill", 4);
+  usleep (200000);
+  before = closed_now ();
+  t0 = now_us ();
+  mhd_ws_server_destroy (ws);           /* bounded: ~CLOSE_TIMEOUT_SEC, not 30 s */
   ws = NULL;
+  CHECK (now_us () - t0 < 8000000);
   CHECK (1001 == expect_close (s));
-  CHECK (closed_count == before + 1);
+  CHECK (closed_now () == before + 2);
   close (s);
+  close (stuck);
   MHD_stop_daemon (d);
 }
 
@@ -412,6 +573,9 @@ main (void)
      accept-key, echo, fragments, 5 protocol errors, 2 broadcast */
   expected_closed = 1 + 1 + 1 + 5 + 2;
   wait_closed (expected_closed);
+  test_slow_client_is_dropped ();
+  test_queue_cap_after_big_message ();
+  test_close_timeout ();
   test_destroy_closes_open_connections (d);
 
   if (0 == failures)
