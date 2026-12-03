@@ -41,3 +41,9 @@ jobs:
             git --no-pager diff -- devbox.lock
             exit 1
           fi
+
+      - name: build and test
+        run: |
+          devbox run -- cmake -S . -B build
+          devbox run -- cmake --build build -j
+          devbox run -- ctest --test-dir build --output-on-failure
