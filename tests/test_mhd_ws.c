@@ -19,8 +19,22 @@ static int failures;
 #define CHECK(c) do { if (! (c)) { failures++; \
   fprintf (stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
 
+/* main server: CLOSE policy, small limits so the tests run fast */
 static struct mhd_ws_server *ws;
-static uint16_t port;
+static const struct mhd_ws_options ws_opts = {
+  .max_message_size = 64 * 1024,
+  .max_queue_bytes = 1024 * 1024,
+  .close_timeout_ms = 500,
+};
+/* second server: REJECT policy, short send timeout */
+static struct mhd_ws_server *ws_reject;
+static const struct mhd_ws_options reject_opts = {
+  .max_queue_bytes = 64 * 1024,
+  .send_timeout_ms = 1000,
+  .on_queue_full = MHD_WS_QUEUE_FULL_REJECT,
+};
+static uint16_t port, main_port, reject_port;
+static struct mhd_ws_conn *last_me; /* connection that last sent "me" */
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int closed_count;
 
@@ -41,15 +55,23 @@ now_us (void)
 }
 
 
-/* echo; "bcast" is broadcast to everybody; "bye" makes the server close */
+/* echo; "bcast" is broadcast to everybody; "bye" makes the server close;
+   "me" records the connection for the test thread */
 static void
 on_message (void *cls, struct mhd_ws_conn *conn, enum mhd_ws_type type,
             const void *data, size_t len)
 {
   (void) cls;
-  if ( (4 == len) && (0 == memcmp (data, "huge", 4)) )
+  if ( (2 == len) && (0 == memcmp (data, "me", 2)) )
   {
-    /* one message above the 4 MiB cap is accepted into an empty queue,
+    pthread_mutex_lock (&lock);
+    last_me = conn;
+    pthread_mutex_unlock (&lock);
+    (void) mhd_ws_send (conn, type, data, len);
+  }
+  else if ( (4 == len) && (0 == memcmp (data, "huge", 4)) )
+  {
+    /* one message above the 1 MiB cap is accepted into an empty queue,
        but nothing more may be queued behind it */
     static uint8_t big[5 * 1024 * 1024];
 
@@ -85,10 +107,11 @@ static enum MHD_Result
 handler (void *cls, struct MHD_Connection *c, const char *url, const char *method,
          const char *version, const char *upload, size_t *upload_size, void **req_cls)
 {
-  (void) cls; (void) url; (void) version; (void) upload; (void) upload_size;
+  (void) url; (void) version; (void) upload; (void) upload_size;
   (void) req_cls;
   if (mhd_ws_is_upgrade_request (c, method))
-    return mhd_ws_upgrade (ws, c, &on_message, &on_close, NULL);
+    return mhd_ws_upgrade (*(struct mhd_ws_server **) cls, c, &on_message,
+                           &on_close, NULL);
   return MHD_NO;
 }
 
@@ -423,6 +446,23 @@ test_server_close_and_broadcast (void)
 }
 
 
+/* Send "me" and return the server-side connection of @a s. */
+static struct mhd_ws_conn *
+whoami (int s)
+{
+  uint8_t buf[16];
+  size_t n;
+  struct mhd_ws_conn *c;
+
+  send_frame (s, 1, 1, "me", 2);
+  CHECK (1 == recv_frame (s, buf, &n));
+  pthread_mutex_lock (&lock);
+  c = last_me;
+  pthread_mutex_unlock (&lock);
+  return c;
+}
+
+
 /* Reads the whole flood on another thread, like a healthy client would. */
 static void *
 fast_reader (void *arg)
@@ -446,26 +486,31 @@ test_slow_client_is_dropped (void)
   pthread_t t;
   int slow = open_ws_rcvbuf (4096), fast = open_ws ();
   int fast_arg = fast, before = closed_now ();
+  struct mhd_ws_conn *fast_conn;
   int i;
 
   /* make sure both are registered before the flood */
   send_frame (slow, 1, 1, "x", 1);
   CHECK (1 == recv_frame (slow, buf, &n));
-  send_frame (fast, 1, 1, "x", 1);
-  CHECK (1 == recv_frame (fast, buf, &n));
+  fast_conn = whoami (fast);
 
   /* the application produces from its own thread (callbacks run on the
-     library's I/O thread and must not block it); slow never reads again */
+     library's I/O thread and must not block it); slow never reads again.
+     Backpressure: the producer paces itself on the healthy client's queue,
+     so only the stalled client reaches the cap. */
   pthread_create (&t, NULL, &fast_reader, &fast_arg);
   for (i = 0; i < FLOOD_MSGS; i++)
   {
     long t0 = now_us (), dt;
+    int spins = 0;
 
     (void) mhd_ws_broadcast (ws, MHD_WS_BINARY, flood_payload, FLOOD_SIZE);
     dt = now_us () - t0;
     if (dt > flood_max_us)
       flood_max_us = dt;
-    usleep (1000); /* paced: a reading client keeps up, a stalled one cannot */
+    while ( (mhd_ws_queued_bytes (fast_conn) > ws_opts.max_queue_bytes / 2) &&
+            (spins++ < 50000) )
+      usleep (100);
   }
   pthread_join (t, NULL);
 
@@ -505,10 +550,69 @@ test_close_timeout (void)
   CHECK (4000 == expect_close (s));     /* ... and never answer it */
   t0 = now_us ();
   wait_closed (before + 1);
-  CHECK (now_us () - t0 >= 4000000);    /* waited ~CLOSE_TIMEOUT_SEC (5 s) */
-  CHECK (now_us () - t0 < 8000000);
+  CHECK (now_us () - t0 >= 300000);     /* waited ~close_timeout_ms (500 ms) */
+  CHECK (now_us () - t0 < 3000000);
   CHECK (0 >= recv (s, buf, sizeof (buf), 0)); /* then dropped the socket */
   close (s);
+}
+
+
+/* REJECT policy: a full queue fails the send but keeps the connection. */
+static void
+test_reject_keeps_connection (void)
+{
+  static uint8_t chunk[16384];
+  uint8_t buf[sizeof (chunk)];
+  size_t n;
+  int s, i, queued = 0, rc = 0, got = 0;
+  struct mhd_ws_conn *c;
+
+  port = reject_port;
+  s = open_ws_rcvbuf (4096);
+  c = whoami (s);
+  for (i = 0; i < 100000; i++)
+  {
+    rc = mhd_ws_send (c, MHD_WS_BINARY, chunk, sizeof (chunk));
+    if (0 != rc)
+      break;
+    queued++;
+  }
+  CHECK (-1 == rc);
+  CHECK (queued > 0);
+  /* still open: every accepted message arrives, then a normal echo */
+  for (i = 0; i < queued; i++)
+    if ( (2 == recv_frame (s, buf, &n)) && (sizeof (chunk) == n) )
+      got++;
+  CHECK (got == queued);
+  send_frame (s, 1, 1, "x", 1);
+  CHECK (1 == recv_frame (s, buf, &n) && 1 == n);
+  CHECK (0 == mhd_ws_queued_bytes (c)); /* everything was written */
+
+  /* send timeout: fill again and stop reading; dropped after ~1 s */
+  {
+    int before = closed_now ();
+    long t0;
+
+    int k;
+
+    /* the kernel's socket buffers hold more than the 64 KiB queue: keep
+       filling until data stays queued, i.e. writes really stall */
+    for (k = 0; k < 2000; k++)
+    {
+      while (0 == mhd_ws_send (c, MHD_WS_BINARY, chunk, sizeof (chunk)))
+        ;
+      usleep (20000);
+      if (mhd_ws_queued_bytes (c) > 0)
+        break;
+    }
+    CHECK (mhd_ws_queued_bytes (c) > 0);
+    t0 = now_us ();
+    wait_closed (before + 1);
+    CHECK (now_us () - t0 >= 700000);
+    CHECK (now_us () - t0 < 5000000);
+  }
+  close (s);
+  port = main_port;
 }
 
 
@@ -533,9 +637,9 @@ test_destroy_closes_open_connections (struct MHD_Daemon *d)
   usleep (200000);
   before = closed_now ();
   t0 = now_us ();
-  mhd_ws_server_destroy (ws);           /* bounded: ~CLOSE_TIMEOUT_SEC, not 30 s */
+  mhd_ws_server_destroy (ws);           /* bounded: ~close_timeout_ms, not 30 s */
   ws = NULL;
-  CHECK (now_us () - t0 < 8000000);
+  CHECK (now_us () - t0 < 3000000);
   CHECK (1001 == expect_close (s));
   CHECK (closed_now () == before + 2);
   close (s);
@@ -547,21 +651,26 @@ test_destroy_closes_open_connections (struct MHD_Daemon *d)
 int
 main (void)
 {
-  struct MHD_Daemon *d;
-  const union MHD_DaemonInfo *info;
+  struct MHD_Daemon *d, *d_reject;
+  const struct mhd_ws_options bad = { .on_queue_full = 42 };
   int expected_closed;
+  const unsigned int flags = MHD_ALLOW_UPGRADE | MHD_USE_AUTO
+                             | MHD_USE_INTERNAL_POLLING_THREAD | MHD_USE_ERROR_LOG;
 
-  ws = mhd_ws_server_create (64 * 1024);
-  d = MHD_start_daemon (MHD_ALLOW_UPGRADE | MHD_USE_AUTO
-                        | MHD_USE_INTERNAL_POLLING_THREAD | MHD_USE_ERROR_LOG,
-                        0, NULL, NULL, &handler, NULL, MHD_OPTION_END);
-  if ( (NULL == ws) || (NULL == d) )
+  CHECK (NULL == mhd_ws_server_create (&bad)); /* invalid policy is refused */
+  ws = mhd_ws_server_create (&ws_opts);
+  ws_reject = mhd_ws_server_create (&reject_opts);
+  d = MHD_start_daemon (flags, 0, NULL, NULL, &handler, &ws, MHD_OPTION_END);
+  d_reject = MHD_start_daemon (flags, 0, NULL, NULL, &handler, &ws_reject,
+                               MHD_OPTION_END);
+  if ( (NULL == ws) || (NULL == ws_reject) || (NULL == d) || (NULL == d_reject) )
   {
     fprintf (stderr, "setup failed\n");
     return 2;
   }
-  info = MHD_get_daemon_info (d, MHD_DAEMON_INFO_BIND_PORT);
-  port = info->port;
+  main_port = MHD_get_daemon_info (d, MHD_DAEMON_INFO_BIND_PORT)->port;
+  reject_port = MHD_get_daemon_info (d_reject, MHD_DAEMON_INFO_BIND_PORT)->port;
+  port = main_port;
 
   test_handshake_accept_key ();
   test_wrong_version ();
@@ -576,7 +685,10 @@ main (void)
   test_slow_client_is_dropped ();
   test_queue_cap_after_big_message ();
   test_close_timeout ();
+  test_reject_keeps_connection ();
   test_destroy_closes_open_connections (d);
+  mhd_ws_server_destroy (ws_reject);
+  MHD_stop_daemon (d_reject);
 
   if (0 == failures)
     printf ("all tests passed\n");

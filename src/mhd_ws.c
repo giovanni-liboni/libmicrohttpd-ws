@@ -40,15 +40,11 @@
 #endif
 
 #define WS_GUID "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+/* defaults for the zero fields of struct mhd_ws_options */
 #define DEFAULT_MAX_MESSAGE (16u * 1024 * 1024)
-/* a write that makes no progress for this long drops the connection */
-#define SEND_TIMEOUT_MS 30000
-/* bytes waiting in one connection's queue before it is dropped as too slow;
-   a single message bigger than this is still accepted into an empty queue */
-#define MAX_QUEUE_BYTES (4u * 1024 * 1024)
-/* how long to wait for the client's Close answer after ours, how long to
-   wait for EOF after the closing handshake, and the grace period of shutdown */
-#define CLOSE_TIMEOUT_MS 5000
+#define DEFAULT_MAX_QUEUE (4u * 1024 * 1024)
+#define DEFAULT_CLOSE_TIMEOUT_MS 5000
+#define DEFAULT_SEND_TIMEOUT_MS 30000
 /* bytes read per recv(); at most READ_ROUNDS reads per connection per loop */
 #define READ_CHUNK 4096
 #define READ_ROUNDS 16
@@ -73,7 +69,7 @@ struct mhd_ws_server
   bool stopping;
   bool destroyed;         /* destroy returned; the last pending upgrade frees */
   uint64_t stop_deadline; /* when stopping: drop what is left at this time (ms) */
-  size_t max_message_size;
+  struct mhd_ws_options opt; /* every field set (defaults applied) */
 };
 
 struct mhd_ws_conn
@@ -343,7 +339,8 @@ kill_locked (struct mhd_ws_conn *conn)
 
 /**
  * Queue a frame. A Close frame is the last one accepted.
- * A connection whose queue is over MAX_QUEUE_BYTES is too slow: it is dropped.
+ * Over opt.max_queue_bytes, the frame is rejected and, with the CLOSE policy,
+ * the connection is dropped as too slow. Close frames are never rejected.
  * @return 0 if queued, -1 otherwise
  */
 static int
@@ -351,14 +348,16 @@ enqueue_locked (struct mhd_ws_conn *conn, struct frame *f)
 {
   struct qnode *n;
   size_t pending = conn->queued_bytes;
+  const size_t cap = conn->ws->opt.max_queue_bytes;
 
   if (conn->close_queued || conn->dead)
     return -1;
   /* no subtraction from the cap: pending may already exceed it (one big message) */
   if ( (OP_CLOSE != f->op) && (pending > 0) &&
-       ( (pending >= MAX_QUEUE_BYTES) || (f->len > MAX_QUEUE_BYTES - pending) ) )
+       ( (pending >= cap) || (f->len > cap - pending) ) )
   {
-    kill_locked (conn);
+    if (MHD_WS_QUEUE_FULL_CLOSE == conn->ws->opt.on_queue_full)
+      kill_locked (conn);
     return -1;
   }
   n = malloc (sizeof (*n));
@@ -444,7 +443,7 @@ static uint16_t
 process_input (struct mhd_ws_conn *conn)
 {
   struct mhd_ws_server *ws = conn->ws;
-  const size_t max = ws->max_message_size;
+  const size_t max = ws->opt.max_message_size;
   size_t off = 0;
   uint16_t ret = 0;
 
@@ -706,10 +705,13 @@ flush_locked (struct mhd_ws_conn *conn, uint64_t now)
 static bool
 update_state_locked (struct mhd_ws_conn *conn, uint64_t now)
 {
+  const struct mhd_ws_options *opt = &conn->ws->opt;
+
   if (conn->dead)
     return false;
   /* no subtraction: last_progress (set by enqueue) may be later than now */
-  if ( (NULL != conn->qhead) && (now >= conn->last_progress + SEND_TIMEOUT_MS) )
+  if ( (NULL != conn->qhead) &&
+       (now >= conn->last_progress + opt->send_timeout_ms) )
     return false; /* client stopped reading */
   if (conn->ws->stopping && (now >= conn->ws->stop_deadline))
     return false;
@@ -721,7 +723,7 @@ update_state_locked (struct mhd_ws_conn *conn, uint64_t now)
   {
     /* our Close is out: wait for the client's */
     if (0 == conn->deadline)
-      conn->deadline = now + CLOSE_TIMEOUT_MS;
+      conn->deadline = now + opt->close_timeout_ms;
     return now < conn->deadline;
   }
   if (! conn->lingering)
@@ -729,7 +731,7 @@ update_state_locked (struct mhd_ws_conn *conn, uint64_t now)
     /* Lingering close: closing with unread input sends a TCP RST, which can
        make the client drop our Close. Stop writing, read until EOF. */
     conn->lingering = true;
-    conn->deadline = now + CLOSE_TIMEOUT_MS;
+    conn->deadline = now + opt->close_timeout_ms;
     (void) shutdown (conn->sock, SHUT_WR);
   }
   return now < conn->deadline;
@@ -804,8 +806,8 @@ io_thread (void *arg)
       if ( (NULL != c->qhead) && ! c->dead)
       {
         fds[n].events |= POLLOUT;
-        if (c->last_progress + SEND_TIMEOUT_MS < next)
-          next = c->last_progress + SEND_TIMEOUT_MS;
+        if (c->last_progress + ws->opt.send_timeout_ms < next)
+          next = c->last_progress + ws->opt.send_timeout_ms;
       }
       fds[n].revents = 0;
       if ( (0 != c->deadline) && (c->deadline < next) )
@@ -1042,12 +1044,27 @@ make_pipe_nonblocking (int fds[2])
 
 
 struct mhd_ws_server *
-mhd_ws_server_create (size_t max_message_size)
+mhd_ws_server_create (const struct mhd_ws_options *options)
 {
-  struct mhd_ws_server *ws = calloc (1, sizeof (*ws));
+  struct mhd_ws_server *ws;
 
+  if ( (NULL != options) &&
+       (MHD_WS_QUEUE_FULL_CLOSE != options->on_queue_full) &&
+       (MHD_WS_QUEUE_FULL_REJECT != options->on_queue_full) )
+    return NULL;
+  ws = calloc (1, sizeof (*ws));
   if (NULL == ws)
     return NULL;
+  if (NULL != options)
+    ws->opt = *options;
+  if (0 == ws->opt.max_message_size)
+    ws->opt.max_message_size = DEFAULT_MAX_MESSAGE;
+  if (0 == ws->opt.max_queue_bytes)
+    ws->opt.max_queue_bytes = DEFAULT_MAX_QUEUE;
+  if (0 == ws->opt.close_timeout_ms)
+    ws->opt.close_timeout_ms = DEFAULT_CLOSE_TIMEOUT_MS;
+  if (0 == ws->opt.send_timeout_ms)
+    ws->opt.send_timeout_ms = DEFAULT_SEND_TIMEOUT_MS;
   if (0 != make_pipe_nonblocking (ws->wake))
   {
     free (ws);
@@ -1060,8 +1077,6 @@ mhd_ws_server_create (size_t max_message_size)
     free (ws);
     return NULL;
   }
-  ws->max_message_size = (0 != max_message_size) ? max_message_size
-                                                 : DEFAULT_MAX_MESSAGE;
   if (0 != pthread_create (&ws->io, NULL, &io_thread, ws))
   {
     free_server (ws);
@@ -1083,7 +1098,7 @@ mhd_ws_server_destroy (struct mhd_ws_server *ws)
     return; /* misuse (called from a callback): joining ourselves would hang */
   pthread_mutex_lock (&ws->lock);
   ws->stopping = true;
-  ws->stop_deadline = now_ms () + CLOSE_TIMEOUT_MS;
+  ws->stop_deadline = now_ms () + ws->opt.close_timeout_ms;
   for (c = ws->head; NULL != c; c = c->next)
   {
     /* going away: drop unsent data, send 1001 next, then drop the socket */
@@ -1254,4 +1269,18 @@ mhd_ws_close (struct mhd_ws_conn *conn,
   ret = enqueue_close_locked (conn, code);
   pthread_mutex_unlock (&conn->ws->lock);
   return ret;
+}
+
+
+size_t
+mhd_ws_queued_bytes (struct mhd_ws_conn *conn)
+{
+  size_t n;
+
+  if (NULL == conn)
+    return 0;
+  pthread_mutex_lock (&conn->ws->lock);
+  n = conn->queued_bytes;
+  pthread_mutex_unlock (&conn->ws->lock);
+  return n;
 }

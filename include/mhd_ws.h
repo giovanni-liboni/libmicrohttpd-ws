@@ -14,7 +14,7 @@
  * Usage:
  *  1. start the MHD daemon with MHD_ALLOW_UPGRADE and an internal thread
  *     (e.g. MHD_USE_INTERNAL_POLLING_THREAD or MHD_USE_THREAD_PER_CONNECTION);
- *  2. create one mhd_ws_server with mhd_ws_server_create();
+ *  2. create one mhd_ws_server with mhd_ws_server_create() (NULL options = defaults);
  *  3. in the access handler, if mhd_ws_is_upgrade_request() is true,
  *     return mhd_ws_upgrade();
  *  4. call mhd_ws_server_destroy() BEFORE MHD_stop_daemon().
@@ -25,9 +25,8 @@
  * mhd_ws_send(), mhd_ws_broadcast() and mhd_ws_close() only queue frames,
  * never block on the network, and can be called from any thread.
  *
- * Limits: a connection with more than 4 MiB waiting to be sent is too slow and
- * is dropped; a write that makes no progress for 30 s drops the connection;
- * after the server sends Close, the client has 5 s to answer.
+ * Limits are set per server with struct mhd_ws_options. A producer that sends
+ * faster than a client reads should pace itself with mhd_ws_queued_bytes().
  */
 #ifndef MHD_WS_H
 #define MHD_WS_H
@@ -61,6 +60,39 @@ enum mhd_ws_close_code
   MHD_WS_CLOSE_INTERNAL_ERROR = 1011
 };
 
+/** What happens when a frame does not fit in a connection's send queue. */
+enum mhd_ws_queue_full
+{
+  /** Drop the connection as too slow (the frame is not sent). Default. */
+  MHD_WS_QUEUE_FULL_CLOSE = 0,
+  /** Drop only the frame: the send fails with -1, the connection stays open. */
+  MHD_WS_QUEUE_FULL_REJECT = 1
+};
+
+/**
+ * Server settings. Zero-initialize it and set what you need:
+ * every field left at 0 takes its default.
+ */
+struct mhd_ws_options
+{
+  /** Largest message accepted from a client, across fragments; bigger closes
+      with 1009. Default 16 MiB. */
+  size_t max_message_size;
+  /** Bytes that may wait in one connection's send queue, including the frame
+      being written. A single bigger message is still accepted into an empty
+      queue. Default 4 MiB. */
+  size_t max_queue_bytes;
+  /** After the server's Close is written: how long the client has to answer;
+      also how long to wait for EOF afterwards, and the grace period of
+      mhd_ws_server_destroy(). Default 5000 ms. */
+  unsigned int close_timeout_ms;
+  /** A queued write that makes no progress for this long drops the
+      connection. Default 30000 ms. */
+  unsigned int send_timeout_ms;
+  /** Policy when a frame does not fit in the queue. Default CLOSE. */
+  enum mhd_ws_queue_full on_queue_full;
+};
+
 /** Registry of the open WebSocket connections (used for broadcast and shutdown). */
 struct mhd_ws_server;
 
@@ -88,17 +120,15 @@ typedef void
                    struct mhd_ws_conn *conn);
 
 /**
- * Create the WebSocket registry.
- * @param max_message_size largest message accepted from a client, in bytes
- *        (also across fragments); bigger messages close the connection with 1009.
- *        0 selects the default (16 MiB).
- * @return NULL on out of memory
+ * Create the WebSocket registry and start its I/O thread.
+ * @param options settings, copied; NULL for all defaults
+ * @return NULL on invalid options or out of resources
  */
 struct mhd_ws_server *
-mhd_ws_server_create (size_t max_message_size);
+mhd_ws_server_create (const struct mhd_ws_options *options);
 
 /**
- * Close every open connection (code 1001, unsent data is dropped; at most 5 s),
+ * Close every open connection (code 1001, unsent data is dropped; at most close_timeout_ms),
  * stop the I/O thread, and free the registry. Call it before MHD_stop_daemon(),
  * and never from a callback.
  */
@@ -132,7 +162,7 @@ mhd_ws_upgrade (struct mhd_ws_server *ws,
 /**
  * Queue one message, sent as a single frame. Thread-safe, never blocks on the network.
  * @return 0 if queued; -1 if the connection is closing or gone, out of memory,
- *         or its queue is full (the connection is then dropped as too slow)
+ *         or its queue is full (see mhd_ws_options.on_queue_full)
  */
 int
 mhd_ws_send (struct mhd_ws_conn *conn,
@@ -154,9 +184,17 @@ mhd_ws_broadcast (struct mhd_ws_server *ws,
                   size_t len);
 
 /**
+ * Bytes queued for @a conn and not written yet (like a browser's bufferedAmount).
+ * Use it for backpressure: stop producing for a connection while it is high.
+ * Thread-safe.
+ */
+size_t
+mhd_ws_queued_bytes (struct mhd_ws_conn *conn);
+
+/**
  * Start the closing handshake: queue a Close frame with @a code after the
  * messages already queued. Nothing is sent after it. The close callback runs
- * once the client answers, after at most 5 s, or when the socket drops.
+ * once the client answers, after close_timeout_ms, or when the socket drops.
  * @return 0 on success, -1 if already closing
  */
 int
