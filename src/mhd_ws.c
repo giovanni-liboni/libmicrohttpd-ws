@@ -65,9 +65,11 @@ struct mhd_ws_server
   int wake[2];            /* self-pipe to wake the I/O thread */
   bool wake_pending;      /* a byte is in the pipe already */
   struct mhd_ws_conn *head;
-  unsigned int pending;   /* 101 queued, upgrade handler not called yet */
   bool stopping;
-  bool destroyed;         /* destroy returned; the last pending upgrade frees */
+  bool joined;            /* shutdown finished: the I/O thread is gone */
+  mhd_ws_message_cb on_message;
+  mhd_ws_close_cb on_close;
+  void *cls;
   uint64_t stop_deadline; /* when stopping: drop what is left at this time (ms) */
   struct mhd_ws_options opt; /* every field set (defaults applied) */
 };
@@ -78,9 +80,7 @@ struct mhd_ws_conn
   struct mhd_ws_server *ws;
   MHD_socket sock;
   struct MHD_UpgradeResponseHandle *urh;
-  mhd_ws_message_cb on_message;
-  mhd_ws_close_cb on_close;
-  void *cls;
+  void *req_cls;          /* the application's per-request pointer */
 
   /* I/O thread only */
   uint8_t *rbuf;          /* received bytes not parsed yet */
@@ -120,13 +120,6 @@ struct qnode
   struct frame *frame;
 };
 
-struct upgrade_req
-{
-  struct mhd_ws_server *ws;
-  mhd_ws_message_cb on_message;
-  mhd_ws_close_cb on_close;
-  void *cls;
-};
 
 
 /* ------------------------------------------------------------------ */
@@ -565,7 +558,7 @@ process_input (struct mhd_ws_conn *conn)
     discard = conn->close_queued;
     pthread_mutex_unlock (&ws->lock);
     if (! discard)
-      conn->on_message (conn->cls, conn,
+      ws->on_message (ws->cls, conn, conn->req_cls,
                         (OP_TEXT == conn->msg_op) ? MHD_WS_TEXT : MHD_WS_BINARY,
                         (NULL != data) ? (const void *) data : (const void *) "",
                         data_len);
@@ -743,8 +736,8 @@ finish (struct mhd_ws_conn *conn)
 {
   struct mhd_ws_server *ws = conn->ws;
 
-  if (NULL != conn->on_close)
-    conn->on_close (conn->cls, conn);
+  if (NULL != ws->on_close)
+    ws->on_close (ws->cls, conn, conn->req_cls);
   pthread_mutex_lock (&ws->lock);
   if (NULL != conn->prev) conn->prev->next = conn->next;
   else ws->head = conn->next;
@@ -880,13 +873,6 @@ free_server (struct mhd_ws_server *ws)
 }
 
 
-/* One queued handshake is over (handled or failed). */
-static void
-pending_done_locked (struct mhd_ws_server *ws, bool *free_it)
-{
-  ws->pending--;
-  *free_it = ws->destroyed && (0 == ws->pending);
-}
 
 
 static void
@@ -915,21 +901,17 @@ on_upgraded (void *cls,
              MHD_socket sock,
              struct MHD_UpgradeResponseHandle *urh)
 {
-  struct upgrade_req *req = cls;
-  struct mhd_ws_server *ws = req->ws;
+  struct mhd_ws_server *ws = cls;
   struct mhd_ws_conn *conn = calloc (1, sizeof (*conn));
-  bool free_it, started = false;
+  bool started = false;
 
   (void) connection;
-  (void) req_cls;
   if (NULL != conn)
   {
     conn->ws = ws;
     conn->sock = sock;
     conn->urh = urh;
-    conn->on_message = req->on_message;
-    conn->on_close = req->on_close;
-    conn->cls = req->cls;
+    conn->req_cls = req_cls;
     if (extra_in_size > 0)
     {
       /* bytes MHD read past the request: parsed first, as if just received */
@@ -947,10 +929,7 @@ on_upgraded (void *cls,
       }
     }
   }
-  free (req);
-
   pthread_mutex_lock (&ws->lock);
-  pending_done_locked (ws, &free_it);
   if ( (NULL != conn) && (! ws->stopping) )
   {
     setup_socket (sock);
@@ -977,8 +956,6 @@ on_upgraded (void *cls,
     }
     (void) MHD_upgrade_action (urh, MHD_UPGRADE_ACTION_CLOSE);
   }
-  if (free_it)
-    free_server (ws);
 }
 
 
@@ -1044,10 +1021,15 @@ make_pipe_nonblocking (int fds[2])
 
 
 struct mhd_ws_server *
-mhd_ws_server_create (const struct mhd_ws_options *options)
+mhd_ws_server_create (mhd_ws_message_cb on_message,
+                      mhd_ws_close_cb on_close,
+                      void *cls,
+                      const struct mhd_ws_options *options)
 {
   struct mhd_ws_server *ws;
 
+  if (NULL == on_message)
+    return NULL;
   if ( (NULL != options) &&
        (MHD_WS_QUEUE_FULL_CLOSE != options->on_queue_full) &&
        (MHD_WS_QUEUE_FULL_REJECT != options->on_queue_full) )
@@ -1055,6 +1037,9 @@ mhd_ws_server_create (const struct mhd_ws_options *options)
   ws = calloc (1, sizeof (*ws));
   if (NULL == ws)
     return NULL;
+  ws->on_message = on_message;
+  ws->on_close = on_close;
+  ws->cls = cls;
   if (NULL != options)
     ws->opt = *options;
   if (0 == ws->opt.max_message_size)
@@ -1087,17 +1072,16 @@ mhd_ws_server_create (const struct mhd_ws_options *options)
 
 
 void
-mhd_ws_server_destroy (struct mhd_ws_server *ws)
+mhd_ws_server_shutdown (struct mhd_ws_server *ws)
 {
   struct mhd_ws_conn *c;
-  bool free_now;
 
-  if (NULL == ws)
+  if ( (NULL == ws) || ws->joined )
     return;
   if (pthread_equal (pthread_self (), ws->io))
     return; /* misuse (called from a callback): joining ourselves would hang */
   pthread_mutex_lock (&ws->lock);
-  ws->stopping = true;
+  ws->stopping = true; /* from now on, new upgrades are refused or dropped */
   ws->stop_deadline = now_ms () + ws->opt.close_timeout_ms;
   for (c = ws->head; NULL != c; c = c->next)
   {
@@ -1114,14 +1098,21 @@ mhd_ws_server_destroy (struct mhd_ws_server *ws)
   wake_locked (ws);
   pthread_mutex_unlock (&ws->lock);
   pthread_join (ws->io, NULL); /* returns once every connection is finished */
+  ws->joined = true;
+}
 
-  pthread_mutex_lock (&ws->lock);
-  /* a 101 still in flight would call on_upgraded later: let it free ws */
-  free_now = (0 == ws->pending);
-  ws->destroyed = ! free_now;
-  pthread_mutex_unlock (&ws->lock);
-  if (free_now)
-    free_server (ws);
+
+void
+mhd_ws_server_destroy (struct mhd_ws_server *ws)
+{
+  if (NULL == ws)
+    return;
+  mhd_ws_server_shutdown (ws);
+  if (! ws->joined)
+    return; /* misuse (called from a callback) */
+  /* MHD_stop_daemon() has returned (documented requirement), so no upgrade
+     handler can still run and use ws */
+  free_server (ws);
 }
 
 
@@ -1137,19 +1128,15 @@ mhd_ws_is_upgrade_request (struct MHD_Connection *connection,
 
 enum MHD_Result
 mhd_ws_upgrade (struct mhd_ws_server *ws,
-                struct MHD_Connection *connection,
-                mhd_ws_message_cb on_message,
-                mhd_ws_close_cb on_close,
-                void *cls)
+                struct MHD_Connection *connection)
 {
   const char *key, *version;
   char accept[29];
-  struct upgrade_req *req;
   struct MHD_Response *r;
   enum MHD_Result ret;
-  bool free_it;
+  bool stopping;
 
-  if ( (NULL == ws) || (NULL == connection) || (NULL == on_message) )
+  if ( (NULL == ws) || (NULL == connection) )
     return MHD_NO;
   if (! upgrade_headers_ok (connection))
     return queue_error (connection, MHD_HTTP_BAD_REQUEST);
@@ -1164,27 +1151,15 @@ mhd_ws_upgrade (struct mhd_ws_server *ws,
     return queue_error (connection, MHD_HTTP_BAD_REQUEST);
   accept_key (key, accept);
 
-  req = malloc (sizeof (*req));
-  if (NULL == req)
-    return MHD_NO;
-  req->ws = ws;
-  req->on_message = on_message;
-  req->on_close = on_close;
-  req->cls = cls;
-
   pthread_mutex_lock (&ws->lock);
-  if (ws->stopping)
-  {
-    pthread_mutex_unlock (&ws->lock);
-    free (req);
-    return queue_error (connection, MHD_HTTP_SERVICE_UNAVAILABLE);
-  }
-  ws->pending++;
+  stopping = ws->stopping;
   pthread_mutex_unlock (&ws->lock);
+  if (stopping)
+    return queue_error (connection, MHD_HTTP_SERVICE_UNAVAILABLE);
 
-  /* shortcut: if MHD fails to send the 101, on_upgraded never runs and req
-     (a few bytes) leaks and destroy leaves ws allocated; upgrade if it matters */
-  r = MHD_create_response_for_upgrade (&on_upgraded, req);
+  /* nothing is allocated per request: if MHD fails to send the 101,
+     on_upgraded simply never runs and there is nothing to free */
+  r = MHD_create_response_for_upgrade (&on_upgraded, ws);
   ret = MHD_NO;
   if ( (NULL != r) &&
        (MHD_YES == MHD_add_response_header (r, MHD_HTTP_HEADER_UPGRADE,
@@ -1195,15 +1170,6 @@ mhd_ws_upgrade (struct mhd_ws_server *ws,
     ret = MHD_queue_response (connection, MHD_HTTP_SWITCHING_PROTOCOLS, r);
   if (NULL != r)
     MHD_destroy_response (r);
-  if (MHD_YES != ret)
-  {
-    pthread_mutex_lock (&ws->lock);
-    pending_done_locked (ws, &free_it);
-    pthread_mutex_unlock (&ws->lock);
-    free (req);
-    if (free_it)
-      free_server (ws);
-  }
   return ret;
 }
 
