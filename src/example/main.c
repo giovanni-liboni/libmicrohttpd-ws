@@ -1,296 +1,163 @@
 /*
- * main.c
- *      Author: Giovanni Liboni
+ * Copyright 2016-2026 Giovanni Liboni, part of libmicrohttpd-ws
+ * SPDX-License-Identifier: LGPL-2.1-only
+ *
+ * Example: static files from a web root + a WebSocket echo server.
+ *   main PORT [WWW_DIR]      (WWW_DIR defaults to ./example/www)
  */
-#include "microhttpd.h"
-#include <time.h>
+#include <mhd_ws.h>
+
+#include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/types.h>
-#include <stdlib.h>
+#include <unistd.h>
 
-time_t current_time;
-char* c_time_string;
-int cont = 0;
-char PATH[1024];
+#define DEFAULT_DOCUMENT "ws_echo.html"
+#define NOT_FOUND_PAGE "<html><body>File not found</body></html>"
 
-#define FILENAME_GLUE "."
-#define EXTENSION_SVG ".svg"
-#define EXTENSION_JPG ".jpg"
-#define EXTENSION_JPEG ".jpeg"
-#define EXTENSION_JS ".js"
-#define EXTENSION_PNG ".png"
-#define EXTENSION_BMP ".bmp"
-#define EXTENSION_TIFF ".tiff"
-#define EXTENSION_HTML ".html"
-#define EXTENSION_HTM ".htm"
-#define EXTENSION_CSS ".css"
-#define EXTENSION_GIF ".gif"
-#define EXTENSION_XML ".xml"
+static char www_root[PATH_MAX];
+static struct mhd_ws_server *ws;
 
-#define MIME_DEFAULT "text/plain"
-#define MIME_SVG "image/svg+xml"
-#define MIME_JPEG "image/jpeg"
-#define MIME_JS "text/javascript"
-#define MIME_PNG "image/png"
-#define MIME_BMP "image/bmp"
-#define MIME_TIFF "image/tiff"
-#define MIME_HTML "text/html"
-#define MIME_CSS "text/css"
-#define MIME_GIF "image/gif"
-#define MIME_XML "text/xml"
+static const struct { const char *ext; const char *mime; } mime_types[] = {
+  { ".html", "text/html" }, { ".htm", "text/html" }, { ".css", "text/css" },
+  { ".js", "text/javascript" }, { ".svg", "image/svg+xml" },
+  { ".png", "image/png" }, { ".jpg", "image/jpeg" }, { ".jpeg", "image/jpeg" },
+  { ".gif", "image/gif" }, { ".ico", "image/x-icon" }, { ".xml", "text/xml" },
+};
 
-#define JSON_IDENTIFIER_GLUE '.'
-#define JSON_IDENTIFIER_FIELD "id"
-#define JSON_EVENT_FIELD "event"
 
-#define HTTP_ERROR_PAGE "<html><head><title>Microhttpd Connector - ERROR 404</title></head><body>File not found</body></html>"
-#define HTTP_COMET_PATH "comet"
-#define HTTP_DEFAULT_DOCUMENT "ws_echo.html"
-#define HTTP_SERVER_NAME "radGUI-Connector\2.0"
-#define HTTP_ACCEPT_RANGES "bytes"
-#define HTTP_DEFAULT_MIMETYPE "text/plain"
-
-#define HTTP_POST_PARAMETER "json"
-#define HTTP_POST_RESPONSE "OK"
-
-int handleFileGet( char * c, struct MHD_Connection* connection, const char *url );
-ssize_t fileReader( void *cls, uint64_t pos, char *buf, size_t max );
-void freeFileCallback( void *cls );
-const char * getFileMimeType( const char * filename );
-void addExtraHeaders( struct MHD_Response *response, size_t size,
-		const char * mime_type );
-
-char *str;
-/**
-Option:
-WS_TEXT
-*/
-/*
- * CALLBACK PER LA RICEZIONE DEI DATI DAL CANALE
- */
-static int
-ws_handle_recv( void *cls, char *data_in, int len_data_in,
-		void *data_out, int MAX_LEN_DATA, int *option)
+static const char *
+mime_type (const char *path)
 {
+  const char *dot = strrchr (path, '.');
+  size_t i;
 
-	WS_send((struct MHD_Connection*) cls, data_in,len_data_in, WS_TEXT );
-
-	return MHD_NO;
+  for (i = 0; NULL != dot && i < sizeof (mime_types) / sizeof (mime_types[0]); i++)
+    if (0 == strcmp (dot, mime_types[i].ext))
+      return mime_types[i].mime;
+  return "application/octet-stream";
 }
-/*
-* CALLBACK PER INVIARE DATI SUL CANALE
-*/
+
+
+static void
+echo (void *cls, struct mhd_ws_conn *conn, enum mhd_ws_type type,
+      const void *data, size_t len)
+{
+  (void) cls;
+  (void) mhd_ws_send (conn, type, data, len);
+}
+
+
+static enum MHD_Result
+not_found (struct MHD_Connection *connection)
+{
+  struct MHD_Response *r =
+    MHD_create_response_from_buffer_static (strlen (NOT_FOUND_PAGE), NOT_FOUND_PAGE);
+  enum MHD_Result ret;
+
+  if (NULL == r)
+    return MHD_NO;
+  MHD_add_response_header (r, MHD_HTTP_HEADER_CONTENT_TYPE, "text/html");
+  ret = MHD_queue_response (connection, MHD_HTTP_NOT_FOUND, r);
+  MHD_destroy_response (r);
+  return ret;
+}
+
+
+/* Serve a file only if its resolved path stays inside www_root. */
+static enum MHD_Result
+serve_file (struct MHD_Connection *connection, const char *url)
+{
+  char wanted[PATH_MAX], resolved[PATH_MAX];
+  size_t root_len = strlen (www_root);
+  struct MHD_Response *r;
+  struct stat st;
+  enum MHD_Result ret;
+  int fd, n;
+
+  n = snprintf (wanted, sizeof (wanted), "%s%s%s", www_root, url,
+                (0 == strcmp (url, "/")) ? DEFAULT_DOCUMENT : "");
+  if ( (n < 0) || ((size_t) n >= sizeof (wanted)) ||
+       (NULL == realpath (wanted, resolved)) ||
+       (0 != strncmp (resolved, www_root, root_len)) ||
+       ('/' != resolved[root_len]) )
+    return not_found (connection);
+
+  fd = open (resolved, O_RDONLY);
+  if (-1 == fd)
+    return not_found (connection);
+  if ( (0 != fstat (fd, &st)) || (! S_ISREG (st.st_mode)) )
+  {
+    close (fd);
+    return not_found (connection);
+  }
+  r = MHD_create_response_from_fd ((size_t) st.st_size, fd); /* MHD closes fd */
+  if (NULL == r)
+  {
+    close (fd);
+    return MHD_NO;
+  }
+  MHD_add_response_header (r, MHD_HTTP_HEADER_CONTENT_TYPE, mime_type (resolved));
+  ret = MHD_queue_response (connection, MHD_HTTP_OK, r);
+  MHD_destroy_response (r);
+  return ret;
+}
+
+
+static enum MHD_Result
+handle_request (void *cls, struct MHD_Connection *connection,
+                const char *url, const char *method, const char *version,
+                const char *upload_data, size_t *upload_data_size, void **req_cls)
+{
+  (void) cls; (void) version; (void) upload_data; (void) upload_data_size;
+  (void) req_cls;
+
+  if (mhd_ws_is_upgrade_request (connection, method))
+    return mhd_ws_upgrade (ws, connection, &echo, NULL, NULL);
+  if ( (0 != strcmp (method, MHD_HTTP_METHOD_GET)) &&
+       (0 != strcmp (method, MHD_HTTP_METHOD_HEAD)) )
+    return MHD_NO;
+  return serve_file (connection, url);
+}
+
+
 int
-ws_handle_send( void *cls, char *data_out, int MAX_LEN_DATA, int *option )
+main (int argc, char *const *argv)
 {
-	static int i_private=0;
-	sleep(1);
-	char *string=(char *)malloc(sizeof(char)* 256);
+  struct MHD_Daemon *daemon;
 
-	sprintf(string,"Numero inviato dal server %d\n", i_private);
-	strcpy((char *)data_out, string);
-	i_private++;
+  if ( (argc < 2) || (argc > 3) )
+  {
+    fprintf (stderr, "usage: %s PORT [WWW_DIR]\n", argv[0]);
+    return 1;
+  }
+  if (NULL == realpath ((3 == argc) ? argv[2] : "example/www", www_root))
+  {
+    perror ("web root");
+    return 1;
+  }
+  ws = mhd_ws_server_create (0);
+  if (NULL == ws)
+    return 1;
+  daemon = MHD_start_daemon (MHD_ALLOW_UPGRADE | MHD_USE_AUTO
+                             | MHD_USE_INTERNAL_POLLING_THREAD
+                             | MHD_USE_ERROR_LOG,
+                             (uint16_t) atoi (argv[1]), NULL, NULL,
+                             &handle_request, NULL, MHD_OPTION_END);
+  if (NULL == daemon)
+  {
+    fprintf (stderr, "cannot start the daemon on port %s\n", argv[1]);
+    mhd_ws_server_destroy (ws);
+    return 1;
+  }
+  printf ("Serving %s on http://localhost:%s - press Enter to stop\n",
+          www_root, argv[1]);
+  (void) getc (stdin);
 
-	int len = strlen(string);
-
-	SAFE_FREE(string);
-	// OPZIONE PER SPECIFICARE LA TIPOLOGIA DEL DATO DA INVIARE SUL CANALE
-	*option = WS_TEXT;
-
-	// BISOGNA RITORNARE LA LUNGHEZZA DEI DATI DA INVIARE
-	return len;
-}
-/*
-* CALLBACK PER LIBERARE LA MEMORIA LEGATA AL PUNTATORE PASSATO CLS
-*/
-void
-ws_free_callback( void *cls)
-{
-	free( cls);
-}
-static int
-handle_response (void *cls,
-		struct MHD_Connection *connection,
-		const char *url,
-		const char *method,
-		const char *version,
-		const char *upload_data, size_t *upload_data_size, void **ptr)
-{
-	static int aptr;
-	int ret = MHD_NO;
-
-	if (&aptr != *ptr)
-	{
-		/* do never respond on first call */
-		*ptr = &aptr;
-		return MHD_YES;
-	}
-
-    if ( MHD_YES == WS_upgrade_request( connection ) )
-    {
-
-	    ret = WS_start( connection,
-	    		  ws_handle_recv,
-				  NULL,
-				  NULL, connection);
-	    return ret;
-    }
-
-	if ( strcmp( method, MHD_HTTP_METHOD_GET ) == 0 )
-	{
-		*ptr = NULL;
-        return handleFileGet( PATH, connection, url );
-	}
-	*ptr = NULL;                  /* reset when done */
-	return ret;
-}
-ssize_t fileReader( void *cls, uint64_t pos, char *buf, size_t max )
-{
-	FILE *file = (FILE*) cls;
-	(void) fseek( file, pos, SEEK_SET );
-	return fread( buf, 1, max, file );
-}
-void freeFileCallback( void *cls )
-{
-	FILE *file = (FILE*) cls;
-	fclose( file );
-}
-const char * getFileMimeType( const char * filename )
-{
-	char * start = strstr( filename, FILENAME_GLUE );
-
-	if ( 0 == strcmp( start, EXTENSION_SVG ) )
-		return MIME_SVG;
-	if ( 0 == strcmp( start, EXTENSION_JS ) )
-		return MIME_JS;
-	if ( 0 == strcmp( start, EXTENSION_CSS ) )
-		return MIME_CSS;
-	if ( 0 == strcmp( start, EXTENSION_JPG ) )
-		return MIME_JPEG;
-	if ( 0 == strcmp( start, EXTENSION_JPEG ) )
-		return MIME_JPEG;
-	if ( 0 == strcmp( start, EXTENSION_HTML ) )
-		return MIME_HTML;
-	if ( 0 == strcmp( start, EXTENSION_HTM ) )
-		return MIME_HTML;
-	if ( 0 == strcmp( start, EXTENSION_TIFF ) )
-		return MIME_TIFF;
-	if ( 0 == strcmp( start, EXTENSION_BMP ) )
-		return MIME_BMP;
-	if ( 0 == strcmp( start, EXTENSION_XML ) )
-		return MIME_XML;
-	if ( 0 == strcmp( start, EXTENSION_PNG ) )
-		return MIME_PNG;
-	if ( 0 == strcmp( start, EXTENSION_GIF ) )
-		return MIME_GIF;
-
-	return MIME_DEFAULT;
-}
-void addExtraHeaders( struct MHD_Response *response, size_t size,
-		const char * mime_type )
-{
-	MHD_add_response_header( response, MHD_HTTP_HEADER_SERVER, HTTP_SERVER_NAME );
-	MHD_add_response_header( response, MHD_HTTP_HEADER_ACCEPT_RANGES,
-			HTTP_ACCEPT_RANGES );
-	MHD_add_response_header( response, MHD_HTTP_HEADER_CONTENT_TYPE, mime_type );
-}
-int handleFileGet( char * c,
-		struct MHD_Connection* connection, const char *url )
-{
-	struct MHD_Response *response;
-	int ret;
-	struct stat buf;
-	unsigned int response_status;
-	char * filename;
-	int filenameLen = 0;
-
-	if ( strcmp( "/", url ) == 0 )
-	{
-		filenameLen = strlen( c ) + strlen( url )
-                		+ strlen( HTTP_DEFAULT_DOCUMENT ) + 1;
-		filename = (char*) malloc( sizeof(char) * filenameLen );
-		strcpy( filename, c );
-		strcat( filename, url );
-		strcat( filename, HTTP_DEFAULT_DOCUMENT );
-	}
-	else
-	{
-		filenameLen = strlen( c ) + strlen( url ) + 1;
-		filename = (char*) malloc( sizeof(char) * filenameLen );
-		strcpy( filename, c );
-		strcat( filename, url );
-	}
-
-	printf( "Microhttpd-connector - Requested file:\n%s\n", filename );
-
-	if ( stat( filename, &buf ) )
-	{
-		printf( "Microhttpd-connector - File not found:\n%s\n", filename );
-
-		response = MHD_create_response_from_buffer( strlen( HTTP_ERROR_PAGE ),
-				(void *) HTTP_ERROR_PAGE, MHD_RESPMEM_PERSISTENT );
-        addExtraHeaders( response, strlen( HTTP_ERROR_PAGE ), MIME_HTML );
-		response_status = MHD_HTTP_NOT_FOUND;
-	}
-	else
-	{
-		FILE *file = fopen( filename, "rb" );
-		response = MHD_create_response_from_callback( buf.st_size, 32 * 1024,
-                &fileReader, file, &freeFileCallback );
-        addExtraHeaders( response, buf.st_size,
-                getFileMimeType( filename ) );
-		// Check if error occured during response process
-		if ( response == NULL )
-		{
-			fclose( file );
-			free( filename );
-			return MHD_NO;
-		}
-        // fclose called by freeFileCallback function
-		response_status = MHD_HTTP_OK;
-	}
-
-	/*
-	 * Commit response
-	 */
-	ret = MHD_queue_response( connection, response_status, response );
-	MHD_destroy_response( response );
-
-	free( filename );
-	return ret;
-}
-
-int main (int argc, char *const *argv)
-{
-	if (getcwd(PATH, sizeof(PATH)) == NULL)
-		perror("getcwd() error");
-	strcat(PATH, "/example/www");
-
-	struct MHD_Daemon *daemon;
-
-	if (argc != 2)
-	{
-		printf ("%s PORT\n", argv[0]);
-		return 1;
-	}
-	// ESEMPIO DI FUNZIONAMENTO PER PASSARE UN PUNTATORE GENERICO ALLE CALLBACK
-	str = malloc(sizeof(char) * 10);
-	strcpy(str, "Ciao\0");
-
-	daemon  = MHD_start_daemon (MHD_USE_THREAD_PER_CONNECTION | MHD_USE_DEBUG,
-			atoi (argv[1]),
-			NULL, NULL, &handle_response, NULL, MHD_OPTION_END);
-
-	printf("Daemon start...\n");
-	(void) getc (stdin);
-
-
-	free(str);
-	MHD_stop_daemon (daemon);
-
-
-	printf("Daemon END \n");
-	return 0;
+  mhd_ws_server_destroy (ws); /* before MHD_stop_daemon */
+  MHD_stop_daemon (daemon);
+  return 0;
 }

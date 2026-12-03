@@ -37,7 +37,7 @@
       <a href="#getting-started">Getting Started</a>
       <ul>
         <li><a href="#prerequisites">Prerequisites</a></li>
-        <li><a href="#installation">Installation</a></li>
+        <li><a href="#build-and-test">Build and test</a></li>
       </ul>
     </li>
     <li><a href="#usage">Usage</a></li>
@@ -53,52 +53,98 @@
 <!-- ABOUT THE PROJECT -->
 ## About The Project
 
-This is a modified version of libmicrohttpd (0.9.26) to support the [websocket protocol](https://en.wikipedia.org/wiki/WebSocket) natively. It partially implements the websocket protocol as specified in the technical document [rfc6455](https://datatracker.ietf.org/doc/html/rfc6455) to deploy a simple server that supports Synchronous and asynchronous text requests.
+A small C library that adds [WebSocket](https://datatracker.ietf.org/doc/html/rfc6455) server support to
+[GNU libmicrohttpd](https://www.gnu.org/software/libmicrohttpd/) **1.0.11**, using libmicrohttpd's official
+HTTP "upgrade" API. libmicrohttpd itself is not modified.
+
+Earlier versions of this project were a patched fork of libmicrohttpd 0.9.26; that fork is still available in the git history.
+
+Supported: the RFC 6455 handshake (version 13), text and binary messages, fragmented messages,
+ping/pong, the closing handshake, strict UTF-8 validation of text messages, a maximum message
+size, broadcast to all clients, and a clean shutdown.
+Not supported: extensions (e.g. `permessage-deflate`), subprotocol negotiation, Windows.
 
 <!-- GETTING STARTED -->
 ## Getting Started
 
-This is an example of how you may give instructions on setting up your project locally.
-To get a local copy up and running follow these simple example steps.
-
 ### Prerequisites
 
-Let's install the dependencies, tested on Ubuntu 18.04:
+* CMake >= 3.16, make, a C11 compiler, pkg-config
+* Network access at configure time: CMake downloads `libmicrohttpd-1.0.11.tar.gz` from ftp.gnu.org and checks its SHA-256
 
-* Ubuntu 18.04
-  ```sh
-  sudo apt-get install cmake autoconf automake libtool libgcrypt11-dev libcurl4-gnutls-dev
-  ```
+The [devbox](https://www.jetify.com/devbox) environment in this repository provides all of them:
+```sh
+devbox shell
+```
 
-### Installation
+### Build and test
 
-1. Create the build directory and move in
-   ```sh
-   mkdir build
-   cd build
-   ```
-2. Initialize the project
-   ```sh
-   cmake ..
-   ```
-3. Compile the libmicrohttpd library
-   ```sh
-   make microhttpd_install
-   ```
+```sh
+cmake -S . -B build
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+This builds libmicrohttpd 1.0.11 (static, without HTTPS), the `mhd_ws` static library, the example, and the tests.
 
 <!-- USAGE EXAMPLES -->
 ## Usage
 
-**Important**: Tested with Opera, Chrome, and Brave. Currently, it does not work with Firefox.
+```c
+#include <mhd_ws.h>
+
+static struct mhd_ws_server *ws;
+
+static void on_message (void *cls, struct mhd_ws_conn *conn, enum mhd_ws_type type,
+                        const void *data, size_t len)
+{
+  mhd_ws_send (conn, type, data, len);          /* echo */
+}
+
+static enum MHD_Result handler (void *cls, struct MHD_Connection *c, const char *url,
+                                const char *method, const char *version, const char *upload,
+                                size_t *upload_size, void **req_cls)
+{
+  if (mhd_ws_is_upgrade_request (c, method))
+    return mhd_ws_upgrade (ws, c, &on_message, NULL, NULL);
+  /* ... normal HTTP handling ... */
+}
+
+int main (void)
+{
+  ws = mhd_ws_server_create (0);                /* 0 = 16 MiB max message */
+  struct MHD_Daemon *d = MHD_start_daemon (MHD_ALLOW_UPGRADE | MHD_USE_AUTO
+                                           | MHD_USE_INTERNAL_POLLING_THREAD,
+                                           9090, NULL, NULL, &handler, NULL, MHD_OPTION_END);
+  /* ... */
+  mhd_ws_server_destroy (ws);                   /* before MHD_stop_daemon */
+  MHD_stop_daemon (d);
+}
+```
+
+Every WebSocket connection runs on its own thread, and the callbacks are called on it.
+`mhd_ws_send`, `mhd_ws_broadcast` and `mhd_ws_close` can be called from any thread, as long as the connection's
+close callback has not returned yet. The full API is documented in [`include/mhd_ws.h`](include/mhd_ws.h).
+
+### Migrating from the 0.9.26 fork
+
+| Old (fork) | New |
+|---|---|
+| `WS_upgrade_request(connection)` | `mhd_ws_is_upgrade_request(connection, method)` |
+| `WS_start(connection, rcv, snd, fwc, cls)` | `mhd_ws_upgrade(ws, connection, on_message, on_close, cls)` |
+| `WS_send(connection, data, len, WS_TEXT)` | `mhd_ws_send(conn, MHD_WS_TEXT, data, len)` |
+| `rcv` returning data to send / `WS_TEXT_TO_ALL` | call `mhd_ws_send` / `mhd_ws_broadcast` from `on_message` |
+| `snd` sender thread callback | your own thread calling `mhd_ws_send` |
+| `fwc` free callback | `on_close` |
+| `MHD_USE_THREAD_PER_CONNECTION` | any internal-thread mode, plus `MHD_ALLOW_UPGRADE` |
 
 ### Example: Echo server
 
-1. Initialize and compile the library as indicated in the **Installation** section. Then, in the build directory, run
 ```sh
-make run_main
+cmake --build build --target run_main
 ```
 
-Then go to [localhost:9090](http://localhost:9090)
+Then open [localhost:9090](http://localhost:9090). Or run `build/src/example/main PORT [WWW_DIR]` directly.
 
 <!-- CONTRIBUTING -->
 ## Contributing
