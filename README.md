@@ -122,8 +122,8 @@ int main (void)
 }
 ```
 
-Every WebSocket connection has a reader thread, which calls the callbacks, and a writer thread.
-`mhd_ws_send`, `mhd_ws_broadcast` and `mhd_ws_close` only queue frames: they never block on the network and can be
+Each `mhd_ws_server` has one I/O thread that serves all its connections with `poll()`, and the callbacks run on it:
+keep them short, and hand slow work to your own threads. `mhd_ws_send`, `mhd_ws_broadcast` and `mhd_ws_close` only queue frames: they never block on the network and can be
 called from any thread, as long as the connection's close callback has not returned yet.
 
 Limits per connection: more than 4 MiB waiting to be sent drops the client as too slow; a write that makes no
