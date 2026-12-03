@@ -139,7 +139,7 @@ main (int argc, char *const *argv)
     perror ("web root");
     return 1;
   }
-  ws = mhd_ws_server_create (0);
+  ws = mhd_ws_server_create (NULL); /* default limits */
   if (NULL == ws)
     return 1;
   daemon = MHD_start_daemon (MHD_ALLOW_UPGRADE | MHD_USE_AUTO

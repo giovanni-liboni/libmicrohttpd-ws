@@ -112,7 +112,7 @@ static enum MHD_Result handler (void *cls, struct MHD_Connection *c, const char 
 
 int main (void)
 {
-  ws = mhd_ws_server_create (0);                /* 0 = 16 MiB max message */
+  ws = mhd_ws_server_create (NULL);             /* NULL = default limits */
   struct MHD_Daemon *d = MHD_start_daemon (MHD_ALLOW_UPGRADE | MHD_USE_AUTO
                                            | MHD_USE_INTERNAL_POLLING_THREAD,
                                            9090, NULL, NULL, &handler, NULL, MHD_OPTION_END);
@@ -126,8 +126,26 @@ Each `mhd_ws_server` has one I/O thread that serves all its connections with `po
 keep them short, and hand slow work to your own threads. `mhd_ws_send`, `mhd_ws_broadcast` and `mhd_ws_close` only queue frames: they never block on the network and can be
 called from any thread, as long as the connection's close callback has not returned yet.
 
-Limits per connection: more than 4 MiB waiting to be sent drops the client as too slow; a write that makes no
-progress for 30 s drops it; after the server sends Close, the client has 5 s to answer. The full API is documented in [`include/mhd_ws.h`](include/mhd_ws.h).
+### Limits and backpressure
+
+Limits are set per server with `struct mhd_ws_options`. Zero-initialize it; every field left at 0 takes its default.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `max_message_size` | 16 MiB | Largest message accepted from a client; bigger closes with 1009 |
+| `max_queue_bytes` | 4 MiB | Bytes that may wait in one connection's send queue |
+| `close_timeout_ms` | 5000 | Time the client has to answer the server's Close; also the shutdown grace period |
+| `send_timeout_ms` | 30000 | A queued write that makes no progress for this long drops the connection |
+| `on_queue_full` | `MHD_WS_QUEUE_FULL_CLOSE` | `CLOSE` drops a client whose queue is full; `REJECT` drops only the message (the send returns -1) |
+
+```c
+struct mhd_ws_options opt = { .max_queue_bytes = 1024 * 1024,
+                              .on_queue_full = MHD_WS_QUEUE_FULL_REJECT };
+ws = mhd_ws_server_create (&opt);
+```
+
+A producer that can send faster than clients read should pace itself with `mhd_ws_queued_bytes (conn)`, which
+works like a browser's `bufferedAmount`. Wait while it is high, instead of relying on the queue limit. The full API is documented in [`include/mhd_ws.h`](include/mhd_ws.h).
 
 ### Migrating from the 0.9.26 fork
 
@@ -140,6 +158,7 @@ progress for 30 s drops it; after the server sends Close, the client has 5 s to 
 | `snd` sender thread callback | your own thread calling `mhd_ws_send` |
 | `fwc` free callback | `on_close` |
 | `MHD_USE_THREAD_PER_CONNECTION` | any internal-thread mode, plus `MHD_ALLOW_UPGRADE` |
+| no limits | `struct mhd_ws_options` passed to `mhd_ws_server_create` |
 
 ### Example: Echo server
 
