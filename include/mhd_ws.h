@@ -1,0 +1,157 @@
+/*
+ * Copyright 2016-2026 Giovanni Liboni, part of libmicrohttpd-ws
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License version 2.1.
+ * See the LICENSE file for details.
+ */
+
+/**
+ * @file mhd_ws.h
+ * @brief WebSocket (RFC 6455) server support on top of GNU libmicrohttpd >= 1.0,
+ *        built on the official "upgrade" API.
+ *
+ * Usage:
+ *  1. start the MHD daemon with MHD_ALLOW_UPGRADE and an internal thread
+ *     (e.g. MHD_USE_INTERNAL_POLLING_THREAD or MHD_USE_THREAD_PER_CONNECTION);
+ *  2. create one mhd_ws_server with mhd_ws_server_create();
+ *  3. in the access handler, if mhd_ws_is_upgrade_request() is true,
+ *     return mhd_ws_upgrade();
+ *  4. call mhd_ws_server_destroy() BEFORE MHD_stop_daemon().
+ *
+ * Every WebSocket connection gets its own reader thread; the callbacks run on it.
+ * mhd_ws_send(), mhd_ws_broadcast() and mhd_ws_close() can be called from any thread.
+ */
+#ifndef MHD_WS_H
+#define MHD_WS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <microhttpd.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** Type of a data message. */
+enum mhd_ws_type
+{
+  MHD_WS_TEXT = 1,
+  MHD_WS_BINARY = 2
+};
+
+/** Close status codes (RFC 6455, section 7.4.1). */
+enum mhd_ws_close_code
+{
+  MHD_WS_CLOSE_NORMAL = 1000,
+  MHD_WS_CLOSE_GOING_AWAY = 1001,
+  MHD_WS_CLOSE_PROTOCOL_ERROR = 1002,
+  MHD_WS_CLOSE_UNSUPPORTED_DATA = 1003,
+  MHD_WS_CLOSE_INVALID_PAYLOAD = 1007,
+  MHD_WS_CLOSE_POLICY_VIOLATION = 1008,
+  MHD_WS_CLOSE_MESSAGE_TOO_BIG = 1009,
+  MHD_WS_CLOSE_INTERNAL_ERROR = 1011
+};
+
+/** Registry of the open WebSocket connections (used for broadcast and shutdown). */
+struct mhd_ws_server;
+
+/** One open WebSocket connection. Valid until its close callback returns. */
+struct mhd_ws_conn;
+
+/**
+ * Called on the connection's reader thread for every complete message.
+ * Text messages are already validated as UTF-8.
+ * @a data is only valid during the call.
+ */
+typedef void
+(*mhd_ws_message_cb)(void *cls,
+                     struct mhd_ws_conn *conn,
+                     enum mhd_ws_type type,
+                     const void *data,
+                     size_t len);
+
+/**
+ * Called exactly once when the connection is gone, on its reader thread.
+ * After it returns, @a conn must not be used anymore; free @a cls here if needed.
+ */
+typedef void
+(*mhd_ws_close_cb)(void *cls,
+                   struct mhd_ws_conn *conn);
+
+/**
+ * Create the WebSocket registry.
+ * @param max_message_size largest message accepted from a client, in bytes
+ *        (also across fragments); bigger messages close the connection with 1009.
+ *        0 selects the default (16 MiB).
+ * @return NULL on out of memory
+ */
+struct mhd_ws_server *
+mhd_ws_server_create (size_t max_message_size);
+
+/**
+ * Close every open connection (code 1001), wait for their threads to finish,
+ * and free the registry. Call it before MHD_stop_daemon().
+ */
+void
+mhd_ws_server_destroy (struct mhd_ws_server *ws);
+
+/**
+ * Whether the request is a WebSocket opening handshake
+ * (GET with "Upgrade: websocket" and an "upgrade" token in "Connection").
+ * @param method the method given to the access handler
+ */
+bool
+mhd_ws_is_upgrade_request (struct MHD_Connection *connection,
+                           const char *method);
+
+/**
+ * Answer the opening handshake. Call it from the access handler and return its result.
+ * Queues "101 Switching Protocols" on success, or "400 Bad Request" /
+ * "426 Upgrade Required" when the handshake is invalid or the version is not 13.
+ * @param on_message required
+ * @param on_close optional
+ * @param cls passed to both callbacks
+ */
+enum MHD_Result
+mhd_ws_upgrade (struct mhd_ws_server *ws,
+                struct MHD_Connection *connection,
+                mhd_ws_message_cb on_message,
+                mhd_ws_close_cb on_close,
+                void *cls);
+
+/**
+ * Send one message as a single frame. Thread-safe.
+ * @return 0 on success, -1 if the connection is closing or the write failed
+ */
+int
+mhd_ws_send (struct mhd_ws_conn *conn,
+             enum mhd_ws_type type,
+             const void *data,
+             size_t len);
+
+/**
+ * Send one message to every open connection. Thread-safe.
+ * @return the number of connections that received it
+ */
+int
+mhd_ws_broadcast (struct mhd_ws_server *ws,
+                  enum mhd_ws_type type,
+                  const void *data,
+                  size_t len);
+
+/**
+ * Start the closing handshake: send a Close frame with @a code.
+ * The close callback runs once the client answers or the socket drops.
+ * @return 0 on success, -1 if already closing
+ */
+int
+mhd_ws_close (struct mhd_ws_conn *conn,
+              uint16_t code);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* MHD_WS_H */

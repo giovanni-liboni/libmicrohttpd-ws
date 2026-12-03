@@ -1,0 +1,420 @@
+/*
+ * End-to-end tests: a real MHD daemon and a raw-socket WebSocket client.
+ * SPDX-License-Identifier: LGPL-2.1-only
+ */
+#define _GNU_SOURCE /* strcasestr */
+#include <mhd_ws.h>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+static int failures;
+#define CHECK(c) do { if (! (c)) { failures++; \
+  fprintf (stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+
+static struct mhd_ws_server *ws;
+static uint16_t port;
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static int closed_count;
+
+/* echo; "bcast" is broadcast to everybody; "bye" makes the server close */
+static void
+on_message (void *cls, struct mhd_ws_conn *conn, enum mhd_ws_type type,
+            const void *data, size_t len)
+{
+  (void) cls;
+  if ( (5 == len) && (0 == memcmp (data, "bcast", 5)) )
+    (void) mhd_ws_broadcast (ws, type, data, len);
+  else if ( (3 == len) && (0 == memcmp (data, "bye", 3)) )
+    (void) mhd_ws_close (conn, 4000);
+  else
+    (void) mhd_ws_send (conn, type, data, len);
+}
+
+
+static void
+on_close (void *cls, struct mhd_ws_conn *conn)
+{
+  (void) cls; (void) conn;
+  pthread_mutex_lock (&lock);
+  closed_count++;
+  pthread_mutex_unlock (&lock);
+}
+
+
+static enum MHD_Result
+handler (void *cls, struct MHD_Connection *c, const char *url, const char *method,
+         const char *version, const char *upload, size_t *upload_size, void **req_cls)
+{
+  (void) cls; (void) url; (void) version; (void) upload; (void) upload_size;
+  (void) req_cls;
+  if (mhd_ws_is_upgrade_request (c, method))
+    return mhd_ws_upgrade (ws, c, &on_message, &on_close, NULL);
+  return MHD_NO;
+}
+
+
+/* ---------------- client side ---------------- */
+
+static int
+dial (void)
+{
+  struct sockaddr_in a;
+  struct timeval tv = { 5, 0 };
+  int s = socket (AF_INET, SOCK_STREAM, 0);
+
+  memset (&a, 0, sizeof (a));
+  a.sin_family = AF_INET;
+  a.sin_port = htons (port);
+  a.sin_addr.s_addr = htonl (INADDR_LOOPBACK);
+  setsockopt (s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof (tv));
+  if (0 != connect (s, (struct sockaddr *) &a, sizeof (a)))
+  {
+    perror ("connect");
+    exit (2);
+  }
+  return s;
+}
+
+
+static void
+put (int s, const void *p, size_t n)
+{
+  CHECK ((ssize_t) n == send (s, p, n, 0));
+}
+
+
+static int
+get (int s, void *buf, size_t n)
+{
+  uint8_t *p = buf;
+
+  while (n > 0)
+  {
+    ssize_t r = recv (s, p, n, 0);
+
+    if (r <= 0)
+      return -1;
+    p += r;
+    n -= (size_t) r;
+  }
+  return 0;
+}
+
+
+/* Send the handshake; returns the HTTP response head. */
+static void
+handshake (int s, const char *version, char *resp, size_t resp_size)
+{
+  char req[512];
+  size_t n = 0;
+
+  snprintf (req, sizeof (req),
+            "GET /chat HTTP/1.1\r\nHost: localhost\r\n"
+            "Upgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            "Sec-WebSocket-Version: %s\r\n\r\n", version);
+  put (s, req, strlen (req));
+  /* read byte by byte up to the end of the headers: frames may follow */
+  while (n + 1 < resp_size && 0 == get (s, resp + n, 1))
+  {
+    n++;
+    if ( (n >= 4) && (0 == memcmp (resp + n - 4, "\r\n\r\n", 4)) )
+      break;
+  }
+  resp[n] = '\0';
+}
+
+
+static int
+open_ws (void)
+{
+  char resp[1024];
+  int s = dial ();
+
+  handshake (s, "13", resp, sizeof (resp));
+  CHECK (0 == strncmp (resp, "HTTP/1.1 101", 12));
+  return s;
+}
+
+
+/* Client frame: always masked. */
+static void
+send_frame (int s, int fin, int op, const void *data, size_t len)
+{
+  uint8_t f[16 + 70000];
+  const uint8_t mask[4] = { 0x12, 0x34, 0x56, 0x78 };
+  size_t h = 2, i;
+
+  f[0] = (uint8_t) ((fin ? 0x80 : 0) | op);
+  if (len <= 125)
+    f[1] = (uint8_t) (0x80 | len);
+  else
+  {
+    f[1] = 0x80 | 126;
+    f[2] = (uint8_t) (len >> 8);
+    f[3] = (uint8_t) len;
+    h = 4;
+  }
+  memcpy (f + h, mask, 4);
+  for (i = 0; i < len; i++)
+    f[h + 4 + i] = ((const uint8_t *) data)[i] ^ mask[i & 3];
+  put (s, f, h + 4 + len);
+}
+
+
+/* Read a server frame (must be unmasked). Returns opcode or -1. */
+static int
+recv_frame (int s, uint8_t *buf, size_t *len)
+{
+  uint8_t h[2], e[8];
+  size_t n;
+
+  if (0 != get (s, h, 2))
+    return -1;
+  CHECK (0 == (h[1] & 0x80));
+  n = h[1] & 0x7F;
+  if (126 == n)
+  {
+    if (0 != get (s, e, 2))
+      return -1;
+    n = (size_t) e[0] << 8 | e[1];
+  }
+  CHECK (127 != n);
+  if (0 != get (s, buf, n))
+    return -1;
+  *len = n;
+  return h[0] & 0x0F;
+}
+
+
+static uint16_t
+expect_close (int s)
+{
+  uint8_t buf[256];
+  size_t n;
+  int op = recv_frame (s, buf, &n);
+
+  CHECK (8 == op);
+  return (8 == op && n >= 2) ? (uint16_t) (buf[0] << 8 | buf[1]) : 0;
+}
+
+
+static void
+wait_closed (int expected)
+{
+  int i, c = 0;
+
+  for (i = 0; i < 200; i++)
+  {
+    pthread_mutex_lock (&lock);
+    c = closed_count;
+    pthread_mutex_unlock (&lock);
+    if (c >= expected)
+      break;
+    usleep (10000);
+  }
+  CHECK (c == expected);
+}
+
+
+/* ---------------- tests ---------------- */
+
+static void
+test_handshake_accept_key (void)
+{
+  char resp[1024];
+  int s = dial ();
+
+  handshake (s, "13", resp, sizeof (resp));
+  CHECK (0 == strncmp (resp, "HTTP/1.1 101", 12));
+  /* the RFC 6455 section 1.3 example */
+  CHECK (NULL != strstr (resp, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+  CHECK (NULL != strcasestr (resp, "Upgrade: websocket"));
+  close (s);
+}
+
+
+static void
+test_wrong_version (void)
+{
+  char resp[1024];
+  int s = dial ();
+
+  handshake (s, "8", resp, sizeof (resp));
+  CHECK (0 == strncmp (resp, "HTTP/1.1 426", 12));
+  CHECK (NULL != strstr (resp, "Sec-WebSocket-Version: 13"));
+  close (s);
+}
+
+
+static void
+test_echo_and_sizes (void)
+{
+  static uint8_t big[70000], back[70000];
+  uint8_t buf[128];
+  size_t n, i;
+  int s = open_ws ();
+
+  send_frame (s, 1, 1, "hello", 5);
+  CHECK (1 == recv_frame (s, buf, &n));
+  CHECK (5 == n && 0 == memcmp (buf, "hello", 5));
+
+  send_frame (s, 1, 2, "", 0);   /* empty binary message */
+  CHECK (2 == recv_frame (s, buf, &n));
+  CHECK (0 == n);
+
+  for (i = 0; i < 60000; i++)    /* 16-bit length, both directions */
+    big[i] = (uint8_t) i;
+  send_frame (s, 1, 2, big, 60000);
+  CHECK (2 == recv_frame (s, back, &n));
+  CHECK (60000 == n && 0 == memcmp (big, back, n));
+
+  send_frame (s, 1, 8, "\x03\xe8", 2);   /* client closes with 1000 */
+  CHECK (1000 == expect_close (s));
+  close (s);
+}
+
+
+static void
+test_fragments_with_ping (void)
+{
+  uint8_t buf[128];
+  size_t n;
+  int s = open_ws ();
+
+  send_frame (s, 0, 1, "frag", 4);
+  send_frame (s, 1, 9, "pp", 2);        /* ping between fragments */
+  send_frame (s, 0, 0, "men", 3);
+  send_frame (s, 1, 0, "ted", 3);
+  CHECK (10 == recv_frame (s, buf, &n)); /* pong first, same payload */
+  CHECK (2 == n && 0 == memcmp (buf, "pp", 2));
+  CHECK (1 == recv_frame (s, buf, &n));
+  CHECK (10 == n && 0 == memcmp (buf, "fragmented", 10));
+  close (s);
+}
+
+
+static void
+test_protocol_errors (void)
+{
+  uint8_t unmasked[] = { 0x81, 0x02, 'h', 'i' };
+  int s;
+
+  s = open_ws ();               /* invalid UTF-8 (overlong '/') */
+  send_frame (s, 1, 1, "\xc0\xaf", 2);
+  CHECK (1007 == expect_close (s));
+  close (s);
+
+  s = open_ws ();               /* client frames must be masked */
+  put (s, unmasked, sizeof (unmasked));
+  CHECK (1002 == expect_close (s));
+  close (s);
+
+  s = open_ws ();               /* continuation without a start */
+  send_frame (s, 1, 0, "x", 1);
+  CHECK (1002 == expect_close (s));
+  close (s);
+
+  s = open_ws ();               /* reserved opcode */
+  send_frame (s, 1, 3, "x", 1);
+  CHECK (1002 == expect_close (s));
+  close (s);
+
+  s = open_ws ();               /* above max_message_size (64 KiB here) */
+  {
+    static uint8_t p[60000];
+
+    send_frame (s, 0, 2, p, sizeof (p));
+    send_frame (s, 1, 0, p, sizeof (p));
+  }
+  CHECK (1009 == expect_close (s));
+  close (s);
+}
+
+
+static void
+test_server_close_and_broadcast (void)
+{
+  uint8_t buf[128];
+  size_t n;
+  int a = open_ws (), b = open_ws ();
+
+  send_frame (a, 1, 1, "bcast", 5);
+  CHECK (1 == recv_frame (a, buf, &n) && 5 == n);
+  CHECK (1 == recv_frame (b, buf, &n) && 5 == n);
+
+  send_frame (a, 1, 1, "bye", 3);       /* server-initiated close */
+  CHECK (4000 == expect_close (a));
+  send_frame (a, 1, 8, "\x0f\xa0", 2);  /* answer it */
+  close (a);
+  close (b);
+}
+
+
+static void
+test_destroy_closes_open_connections (struct MHD_Daemon *d)
+{
+  uint8_t buf[16];
+  size_t n;
+  int s = open_ws ();
+  int before;
+
+  /* MHD sends the 101 before the upgrade handler runs: an echo proves the
+     connection is registered, so destroy must close it (with on_close) */
+  send_frame (s, 1, 1, "ping", 4);
+  CHECK (1 == recv_frame (s, buf, &n));
+  pthread_mutex_lock (&lock);
+  before = closed_count;
+  pthread_mutex_unlock (&lock);
+  mhd_ws_server_destroy (ws);           /* must not hang */
+  ws = NULL;
+  CHECK (1001 == expect_close (s));
+  CHECK (closed_count == before + 1);
+  close (s);
+  MHD_stop_daemon (d);
+}
+
+
+int
+main (void)
+{
+  struct MHD_Daemon *d;
+  const union MHD_DaemonInfo *info;
+  int expected_closed;
+
+  ws = mhd_ws_server_create (64 * 1024);
+  d = MHD_start_daemon (MHD_ALLOW_UPGRADE | MHD_USE_AUTO
+                        | MHD_USE_INTERNAL_POLLING_THREAD | MHD_USE_ERROR_LOG,
+                        0, NULL, NULL, &handler, NULL, MHD_OPTION_END);
+  if ( (NULL == ws) || (NULL == d) )
+  {
+    fprintf (stderr, "setup failed\n");
+    return 2;
+  }
+  info = MHD_get_daemon_info (d, MHD_DAEMON_INFO_BIND_PORT);
+  port = info->port;
+
+  test_handshake_accept_key ();
+  test_wrong_version ();
+  test_echo_and_sizes ();
+  test_fragments_with_ping ();
+  test_protocol_errors ();
+  test_server_close_and_broadcast ();
+  /* every upgraded connection so far must have reported its close:
+     accept-key, echo, fragments, 5 protocol errors, 2 broadcast */
+  expected_closed = 1 + 1 + 1 + 5 + 2;
+  wait_closed (expected_closed);
+  test_destroy_closes_open_connections (d);
+
+  if (0 == failures)
+    printf ("all tests passed\n");
+  return (0 == failures) ? 0 : 1;
+}
