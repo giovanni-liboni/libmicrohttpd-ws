@@ -12,12 +12,18 @@
  *        built on the official "upgrade" API.
  *
  * Usage:
- *  1. start the MHD daemon with MHD_ALLOW_UPGRADE and an internal thread
+ *  1. create one mhd_ws_server with mhd_ws_server_create(), giving the callbacks;
+ *  2. start the MHD daemon with MHD_ALLOW_UPGRADE and an internal thread
  *     (e.g. MHD_USE_INTERNAL_POLLING_THREAD or MHD_USE_THREAD_PER_CONNECTION);
- *  2. create one mhd_ws_server with mhd_ws_server_create() (NULL options = defaults);
  *  3. in the access handler, if mhd_ws_is_upgrade_request() is true,
- *     return mhd_ws_upgrade();
- *  4. call mhd_ws_server_destroy() BEFORE MHD_stop_daemon().
+ *     optionally set *req_cls to per-connection data, and return mhd_ws_upgrade();
+ *  4. to stop: mhd_ws_server_shutdown(), MHD_stop_daemon(), mhd_ws_server_destroy().
+ *
+ * Per-connection data is MHD's own req_cls: whatever the access handler leaves
+ * in *req_cls is passed to the callbacks. The application owns it and frees it
+ * in its MHD_OPTION_NOTIFY_COMPLETED callback, which MHD calls after on_close
+ * (and also when the 101 could not be sent and the connection never opened).
+ * The library allocates nothing per request, so a failed handshake leaks nothing.
  *
  * Each mhd_ws_server has one I/O thread that serves all its connections with
  * poll(). The callbacks run on that thread: they must not block, or every
@@ -107,30 +113,48 @@ struct mhd_ws_conn;
 typedef void
 (*mhd_ws_message_cb)(void *cls,
                      struct mhd_ws_conn *conn,
+                     void *req_cls,
                      enum mhd_ws_type type,
                      const void *data,
                      size_t len);
 
 /**
  * Called exactly once when the connection is gone, on the server's I/O thread.
- * After it returns, @a conn must not be used anymore; free @a cls here if needed.
+ * After it returns, @a conn must not be used anymore. @a req_cls is still
+ * valid here; MHD's NOTIFY_COMPLETED callback (where you free it) comes later.
  */
 typedef void
 (*mhd_ws_close_cb)(void *cls,
-                   struct mhd_ws_conn *conn);
+                   struct mhd_ws_conn *conn,
+                   void *req_cls);
 
 /**
  * Create the WebSocket registry and start its I/O thread.
+ * @param on_message required
+ * @param on_close optional
+ * @param cls passed to both callbacks (server-wide; per-connection data is req_cls)
  * @param options settings, copied; NULL for all defaults
- * @return NULL on invalid options or out of resources
+ * @return NULL on invalid arguments or out of resources
  */
 struct mhd_ws_server *
-mhd_ws_server_create (const struct mhd_ws_options *options);
+mhd_ws_server_create (mhd_ws_message_cb on_message,
+                      mhd_ws_close_cb on_close,
+                      void *cls,
+                      const struct mhd_ws_options *options);
 
 /**
- * Close every open connection (code 1001, unsent data is dropped; at most close_timeout_ms),
- * stop the I/O thread, and free the registry. Call it before MHD_stop_daemon(),
- * and never from a callback.
+ * Close every open connection (code 1001, unsent data is dropped; at most
+ * close_timeout_ms) and stop the I/O thread. Handshakes arriving later are
+ * refused (503) or dropped with 1001. Call it BEFORE MHD_stop_daemon(), and
+ * never from a callback. Idempotent.
+ */
+void
+mhd_ws_server_shutdown (struct mhd_ws_server *ws);
+
+/**
+ * Free the registry (calls mhd_ws_server_shutdown() first if needed).
+ * Call it AFTER MHD_stop_daemon(): until then, MHD may still run the upgrade
+ * handler of a handshake that was in flight, which uses the registry.
  */
 void
 mhd_ws_server_destroy (struct mhd_ws_server *ws);
@@ -147,17 +171,13 @@ mhd_ws_is_upgrade_request (struct MHD_Connection *connection,
 /**
  * Answer the opening handshake. Call it from the access handler and return its result.
  * Queues "101 Switching Protocols" on success, or "400 Bad Request" /
- * "426 Upgrade Required" when the handshake is invalid or the version is not 13.
- * @param on_message required
- * @param on_close optional
- * @param cls passed to both callbacks
+ * "426 Upgrade Required" when the handshake is invalid or the version is not 13,
+ * or "503 Service Unavailable" after mhd_ws_server_shutdown().
+ * The value the access handler leaves in *req_cls becomes the connection's req_cls.
  */
 enum MHD_Result
 mhd_ws_upgrade (struct mhd_ws_server *ws,
-                struct MHD_Connection *connection,
-                mhd_ws_message_cb on_message,
-                mhd_ws_close_cb on_close,
-                void *cls);
+                struct MHD_Connection *connection);
 
 /**
  * Queue one message, sent as a single frame. Thread-safe, never blocks on the network.

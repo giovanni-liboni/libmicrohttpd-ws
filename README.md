@@ -95,8 +95,8 @@ This builds libmicrohttpd 1.0.11 (static, without HTTPS), the `mhd_ws` static li
 
 static struct mhd_ws_server *ws;
 
-static void on_message (void *cls, struct mhd_ws_conn *conn, enum mhd_ws_type type,
-                        const void *data, size_t len)
+static void on_message (void *cls, struct mhd_ws_conn *conn, void *req_cls,
+                        enum mhd_ws_type type, const void *data, size_t len)
 {
   mhd_ws_send (conn, type, data, len);          /* echo */
 }
@@ -106,21 +106,29 @@ static enum MHD_Result handler (void *cls, struct MHD_Connection *c, const char 
                                 size_t *upload_size, void **req_cls)
 {
   if (mhd_ws_is_upgrade_request (c, method))
-    return mhd_ws_upgrade (ws, c, &on_message, NULL, NULL);
+    return mhd_ws_upgrade (ws, c);              /* *req_cls goes to the callbacks */
   /* ... normal HTTP handling ... */
 }
 
 int main (void)
 {
-  ws = mhd_ws_server_create (NULL);             /* NULL = default limits */
+  ws = mhd_ws_server_create (&on_message, NULL, NULL, NULL); /* NULL = default limits */
   struct MHD_Daemon *d = MHD_start_daemon (MHD_ALLOW_UPGRADE | MHD_USE_AUTO
                                            | MHD_USE_INTERNAL_POLLING_THREAD,
                                            9090, NULL, NULL, &handler, NULL, MHD_OPTION_END);
   /* ... */
-  mhd_ws_server_destroy (ws);                   /* before MHD_stop_daemon */
+  mhd_ws_server_shutdown (ws);                  /* before MHD_stop_daemon */
   MHD_stop_daemon (d);
+  mhd_ws_server_destroy (ws);                   /* after it */
 }
 ```
+
+### Per-connection data
+
+The callbacks are set once per server. Per-connection data is libmicrohttpd's own `req_cls`: whatever the access
+handler leaves in `*req_cls` is passed to `on_message` and `on_close`. The application owns it and frees it in its
+`MHD_OPTION_NOTIFY_COMPLETED` callback, which libmicrohttpd calls after `on_close`, and also when a handshake fails
+and the connection never opens. The library allocates nothing per request.
 
 Each `mhd_ws_server` has one I/O thread that serves all its connections with `poll()`, and the callbacks run on it:
 keep them short, and hand slow work to your own threads. `mhd_ws_send`, `mhd_ws_broadcast` and `mhd_ws_close` only queue frames: they never block on the network and can be
@@ -152,11 +160,11 @@ works like a browser's `bufferedAmount`. Wait while it is high, instead of relyi
 | Old (fork) | New |
 |---|---|
 | `WS_upgrade_request(connection)` | `mhd_ws_is_upgrade_request(connection, method)` |
-| `WS_start(connection, rcv, snd, fwc, cls)` | `mhd_ws_upgrade(ws, connection, on_message, on_close, cls)` |
+| `WS_start(connection, rcv, snd, fwc, cls)` | callbacks in `mhd_ws_server_create`, then `mhd_ws_upgrade(ws, connection)`; per-connection `cls` → MHD's `req_cls` |
 | `WS_send(connection, data, len, WS_TEXT)` | `mhd_ws_send(conn, MHD_WS_TEXT, data, len)` |
 | `rcv` returning data to send / `WS_TEXT_TO_ALL` | call `mhd_ws_send` / `mhd_ws_broadcast` from `on_message` |
 | `snd` sender thread callback | your own thread calling `mhd_ws_send` |
-| `fwc` free callback | `on_close` |
+| `fwc` free callback | free `req_cls` in MHD's `MHD_OPTION_NOTIFY_COMPLETED` callback |
 | `MHD_USE_THREAD_PER_CONNECTION` | any internal-thread mode, plus `MHD_ALLOW_UPGRADE` |
 | no limits | `struct mhd_ws_options` passed to `mhd_ws_server_create` |
 

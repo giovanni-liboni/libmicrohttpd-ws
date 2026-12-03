@@ -55,13 +55,50 @@ now_us (void)
 }
 
 
+/* Per-request data, as an application would keep it in MHD's req_cls. */
+#define REQ_MAGIC 0x57534f4bu
+struct req_data
+{
+  unsigned int magic;
+};
+static int req_allocs, req_frees;
+
+
+static bool
+req_cls_ok (void *req_cls)
+{
+  return (NULL != req_cls) && (REQ_MAGIC == ((struct req_data *) req_cls)->magic);
+}
+
+
+/* MHD_OPTION_NOTIFY_COMPLETED: the application frees its req_cls here */
+static void
+completed (void *cls, struct MHD_Connection *c, void **req_cls,
+           enum MHD_RequestTerminationCode toe)
+{
+  struct req_data *d = *req_cls;
+
+  (void) cls; (void) c; (void) toe;
+  if (NULL == d)
+    return;
+  CHECK (REQ_MAGIC == d->magic);
+  d->magic = 0;
+  free (d);
+  *req_cls = NULL;
+  pthread_mutex_lock (&lock);
+  req_frees++;
+  pthread_mutex_unlock (&lock);
+}
+
+
 /* echo; "bcast" is broadcast to everybody; "bye" makes the server close;
    "me" records the connection for the test thread */
 static void
-on_message (void *cls, struct mhd_ws_conn *conn, enum mhd_ws_type type,
-            const void *data, size_t len)
+on_message (void *cls, struct mhd_ws_conn *conn, void *req_cls,
+            enum mhd_ws_type type, const void *data, size_t len)
 {
   (void) cls;
+  CHECK (req_cls_ok (req_cls));
   if ( (2 == len) && (0 == memcmp (data, "me", 2)) )
   {
     pthread_mutex_lock (&lock);
@@ -94,9 +131,11 @@ on_message (void *cls, struct mhd_ws_conn *conn, enum mhd_ws_type type,
 
 
 static void
-on_close (void *cls, struct mhd_ws_conn *conn)
+on_close (void *cls, struct mhd_ws_conn *conn, void *req_cls)
 {
   (void) cls; (void) conn;
+  /* still valid: MHD frees it (NOTIFY_COMPLETED) only after this */
+  CHECK (req_cls_ok (req_cls));
   pthread_mutex_lock (&lock);
   closed_count++;
   pthread_mutex_unlock (&lock);
@@ -108,10 +147,22 @@ handler (void *cls, struct MHD_Connection *c, const char *url, const char *metho
          const char *version, const char *upload, size_t *upload_size, void **req_cls)
 {
   (void) url; (void) version; (void) upload; (void) upload_size;
-  (void) req_cls;
   if (mhd_ws_is_upgrade_request (c, method))
-    return mhd_ws_upgrade (*(struct mhd_ws_server **) cls, c, &on_message,
-                           &on_close, NULL);
+  {
+    if (NULL == *req_cls)
+    {
+      struct req_data *d = malloc (sizeof (*d));
+
+      if (NULL == d)
+        return MHD_NO;
+      d->magic = REQ_MAGIC;
+      *req_cls = d;
+      pthread_mutex_lock (&lock);
+      req_allocs++;
+      pthread_mutex_unlock (&lock);
+    }
+    return mhd_ws_upgrade (*(struct mhd_ws_server **) cls, c);
+  }
   return MHD_NO;
 }
 
@@ -616,6 +667,43 @@ test_reject_keeps_connection (void)
 }
 
 
+/* Clients that send the handshake and vanish at once: whether or not the 101
+   got out, every req_cls must be freed (and, under LeakSanitizer, the library
+   must not leak anything). */
+static void
+test_abandoned_handshakes (void)
+{
+  const char *req =
+    "GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"
+    "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+    "Sec-WebSocket-Version: 13\r\n\r\n";
+  struct linger rst = { 1, 0 };
+  int i, allocs = 0, frees = 0;
+
+  for (i = 0; i < 50; i++)
+  {
+    int s = dial ();
+
+    setsockopt (s, SOL_SOCKET, SO_LINGER, &rst, sizeof (rst)); /* close = RST */
+    put (s, req, strlen (req));
+    if (0 != (i & 1))
+      usleep (1000);
+    close (s);
+  }
+  for (i = 0; i < 500; i++)
+  {
+    pthread_mutex_lock (&lock);
+    allocs = req_allocs;
+    frees = req_frees;
+    pthread_mutex_unlock (&lock);
+    if (allocs == frees)
+      break;
+    usleep (10000);
+  }
+  CHECK (allocs == frees);
+}
+
+
 static void
 test_destroy_closes_open_connections (struct MHD_Daemon *d)
 {
@@ -637,14 +725,24 @@ test_destroy_closes_open_connections (struct MHD_Daemon *d)
   usleep (200000);
   before = closed_now ();
   t0 = now_us ();
-  mhd_ws_server_destroy (ws);           /* bounded: ~close_timeout_ms, not 30 s */
-  ws = NULL;
+  mhd_ws_server_shutdown (ws);          /* bounded: ~close_timeout_ms, not 30 s */
   CHECK (now_us () - t0 < 3000000);
   CHECK (1001 == expect_close (s));
   CHECK (closed_now () == before + 2);
   close (s);
   close (stuck);
+  /* after shutdown, a new handshake is refused */
+  {
+    char resp[1024];
+    int late = dial ();
+
+    handshake (late, "13", resp, sizeof (resp));
+    CHECK (0 == strncmp (resp, "HTTP/1.1 503", 12));
+    close (late);
+  }
   MHD_stop_daemon (d);
+  mhd_ws_server_destroy (ws);           /* after MHD_stop_daemon */
+  ws = NULL;
 }
 
 
@@ -657,11 +755,16 @@ main (void)
   const unsigned int flags = MHD_ALLOW_UPGRADE | MHD_USE_AUTO
                              | MHD_USE_INTERNAL_POLLING_THREAD | MHD_USE_ERROR_LOG;
 
-  CHECK (NULL == mhd_ws_server_create (&bad)); /* invalid policy is refused */
-  ws = mhd_ws_server_create (&ws_opts);
-  ws_reject = mhd_ws_server_create (&reject_opts);
-  d = MHD_start_daemon (flags, 0, NULL, NULL, &handler, &ws, MHD_OPTION_END);
+  /* invalid arguments are refused */
+  CHECK (NULL == mhd_ws_server_create (&on_message, NULL, NULL, &bad));
+  CHECK (NULL == mhd_ws_server_create (NULL, NULL, NULL, NULL));
+  ws = mhd_ws_server_create (&on_message, &on_close, NULL, &ws_opts);
+  ws_reject = mhd_ws_server_create (&on_message, &on_close, NULL, &reject_opts);
+  d = MHD_start_daemon (flags, 0, NULL, NULL, &handler, &ws,
+                        MHD_OPTION_NOTIFY_COMPLETED, &completed, NULL,
+                        MHD_OPTION_END);
   d_reject = MHD_start_daemon (flags, 0, NULL, NULL, &handler, &ws_reject,
+                               MHD_OPTION_NOTIFY_COMPLETED, &completed, NULL,
                                MHD_OPTION_END);
   if ( (NULL == ws) || (NULL == ws_reject) || (NULL == d) || (NULL == d_reject) )
   {
@@ -686,9 +789,14 @@ main (void)
   test_queue_cap_after_big_message ();
   test_close_timeout ();
   test_reject_keeps_connection ();
+  test_abandoned_handshakes ();
   test_destroy_closes_open_connections (d);
-  mhd_ws_server_destroy (ws_reject);
+  mhd_ws_server_shutdown (ws_reject);
   MHD_stop_daemon (d_reject);
+  mhd_ws_server_destroy (ws_reject);
+  /* every per-request req_cls was handed back to the application */
+  CHECK (req_allocs > 0);
+  CHECK (req_allocs == req_frees);
 
   if (0 == failures)
     printf ("all tests passed\n");
