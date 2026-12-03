@@ -28,6 +28,7 @@ static int closed_count;
 #define FLOOD_SIZE 65000 /* fits the 16-bit length the test client parses */
 static uint8_t flood_payload[FLOOD_SIZE];
 static long flood_max_us;   /* slowest mhd_ws_broadcast call during the flood */
+static int huge_first, huge_second; /* results of the two sends after "huge" */
 
 
 static long
@@ -47,7 +48,22 @@ on_message (void *cls, struct mhd_ws_conn *conn, enum mhd_ws_type type,
             const void *data, size_t len)
 {
   (void) cls;
-  if ( (5 == len) && (0 == memcmp (data, "flood", 5)) )
+  if ( (4 == len) && (0 == memcmp (data, "huge", 4)) )
+  {
+    /* one message above the 4 MiB cap is accepted into an empty queue,
+       but nothing more may be queued behind it */
+    static uint8_t big[5 * 1024 * 1024];
+
+    huge_first = mhd_ws_send (conn, MHD_WS_BINARY, big, sizeof (big));
+    huge_second = mhd_ws_send (conn, MHD_WS_TEXT, "x", 1);
+  }
+  else if ( (4 == len) && (0 == memcmp (data, "fill", 4)) )
+  {
+    static uint8_t big[3 * 1024 * 1024];
+
+    (void) mhd_ws_send (conn, MHD_WS_BINARY, big, sizeof (big));
+  }
+  else if ( (5 == len) && (0 == memcmp (data, "flood", 5)) )
   {
     int i;
 
@@ -466,6 +482,19 @@ test_slow_client_is_dropped (void)
 
 
 static void
+test_queue_cap_after_big_message (void)
+{
+  int s = open_ws_rcvbuf (4096), before = closed_now ();
+
+  send_frame (s, 1, 1, "huge", 4);
+  wait_closed (before + 1);
+  CHECK (0 == huge_first);
+  CHECK (-1 == huge_second);
+  close (s);
+}
+
+
+static void
 test_close_timeout (void)
 {
   uint8_t buf[16];
@@ -489,20 +518,28 @@ test_destroy_closes_open_connections (struct MHD_Daemon *d)
   uint8_t buf[16];
   size_t n;
   int s = open_ws ();
+  int stuck = open_ws_rcvbuf (4096);
   int before;
+  long t0;
 
   /* MHD sends the 101 before the upgrade handler runs: an echo proves the
      connection is registered, so destroy must close it (with on_close) */
   send_frame (s, 1, 1, "ping", 4);
   CHECK (1 == recv_frame (s, buf, &n));
-  pthread_mutex_lock (&lock);
-  before = closed_count;
-  pthread_mutex_unlock (&lock);
-  mhd_ws_server_destroy (ws);           /* must not hang */
+  /* "stuck" never reads a 3 MiB message: its writer blocks in send() */
+  send_frame (stuck, 1, 1, "x", 1);
+  CHECK (1 == recv_frame (stuck, buf, &n));
+  send_frame (stuck, 1, 1, "fill", 4);
+  usleep (200000);
+  before = closed_now ();
+  t0 = now_us ();
+  mhd_ws_server_destroy (ws);           /* bounded: ~CLOSE_TIMEOUT_SEC, not 30 s */
   ws = NULL;
+  CHECK (now_us () - t0 < 8000000);
   CHECK (1001 == expect_close (s));
-  CHECK (closed_count == before + 1);
+  CHECK (closed_now () == before + 2);
   close (s);
+  close (stuck);
   MHD_stop_daemon (d);
 }
 
@@ -537,6 +574,7 @@ main (void)
   expected_closed = 1 + 1 + 1 + 5 + 2;
   wait_closed (expected_closed);
   test_slow_client_is_dropped ();
+  test_queue_cap_after_big_message ();
   test_close_timeout ();
   test_destroy_closes_open_connections (d);
 

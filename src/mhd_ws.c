@@ -82,7 +82,8 @@ struct mhd_ws_conn
   pthread_mutex_t lock;
   pthread_cond_t cond;    /* queue changed, or a state flag changed */
   struct qnode *qhead, *qtail;
-  size_t queued_bytes;
+  size_t queued_bytes;    /* frames waiting in the queue */
+  size_t inflight_bytes;  /* frame the writer is sending right now */
   bool close_queued;      /* a Close is queued or sent: nothing else is accepted */
   bool hard_close;        /* server stopping: drop the socket right after the Close */
   bool reader_done;       /* reader left the frame loop */
@@ -310,11 +311,14 @@ static int
 enqueue_locked (struct mhd_ws_conn *conn, struct frame *f)
 {
   struct qnode *n;
+  size_t pending;
 
   if (conn->close_queued || conn->dead)
     return -1;
-  if ( (OP_CLOSE != f->op) && (conn->queued_bytes > 0) &&
-       (f->len > MAX_QUEUE_BYTES - conn->queued_bytes) )
+  pending = conn->queued_bytes + conn->inflight_bytes; /* sizes of allocated frames: no overflow */
+  /* no subtraction from the cap: pending may already exceed it (one big message) */
+  if ( (OP_CLOSE != f->op) && (pending > 0) &&
+       ( (pending >= MAX_QUEUE_BYTES) || (f->len > MAX_QUEUE_BYTES - pending) ) )
   {
     kill_locked (conn);
     return -1;
@@ -422,6 +426,7 @@ writer (void *arg)
     if (NULL == conn->qhead)
       conn->qtail = NULL;
     conn->queued_bytes -= n->frame->len;
+    conn->inflight_bytes = n->frame->len; /* still counts toward the cap */
     pthread_mutex_unlock (&conn->lock);
 
     is_close = (OP_CLOSE == n->frame->op);
@@ -430,6 +435,7 @@ writer (void *arg)
     free (n);
 
     pthread_mutex_lock (&conn->lock);
+    conn->inflight_bytes = 0;
     if (! ok)
     {
       kill_locked (conn);
@@ -894,6 +900,28 @@ mhd_ws_server_create (size_t max_message_size)
 }
 
 
+static void
+wait_idle_or_kill_locked (struct mhd_ws_server *ws)
+{
+  struct timeval now;
+  struct timespec deadline;
+  struct mhd_ws_conn *c;
+
+  gettimeofday (&now, NULL);
+  deadline.tv_sec = now.tv_sec + CLOSE_TIMEOUT_SEC;
+  deadline.tv_nsec = (long) now.tv_usec * 1000;
+  while (ws->count > 0)
+    if (ETIMEDOUT == pthread_cond_timedwait (&ws->idle, &ws->lock, &deadline))
+      break;
+  for (c = ws->head; NULL != c; c = c->next)
+  {
+    pthread_mutex_lock (&c->lock);
+    kill_locked (c); /* shutdown() makes the blocked send/recv return */
+    pthread_mutex_unlock (&c->lock);
+  }
+}
+
+
 void
 mhd_ws_server_destroy (struct mhd_ws_server *ws)
 {
@@ -916,6 +944,9 @@ mhd_ws_server_destroy (struct mhd_ws_server *ws)
     pthread_cond_broadcast (&c->cond);
     pthread_mutex_unlock (&c->lock);
   }
+  /* SO_SNDTIMEO restarts on every partial write, so a client reading a byte at a
+     time could hold a writer (and us) forever: after a grace period, cut it off */
+  wait_idle_or_kill_locked (ws);
   while (ws->count > 0)
     pthread_cond_wait (&ws->idle, &ws->lock);
   /* a 101 still in flight would call on_upgraded later: let it free ws */
