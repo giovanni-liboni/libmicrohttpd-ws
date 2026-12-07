@@ -46,6 +46,13 @@
 extern "C" {
 #endif
 
+/* Public functions; the library is built with hidden visibility otherwise. */
+#if defined(__GNUC__) || defined(__clang__)
+#define MHD_WS_API __attribute__ ((visibility ("default")))
+#else
+#define MHD_WS_API
+#endif
+
 /** Type of a data message. */
 enum mhd_ws_type
 {
@@ -136,7 +143,7 @@ typedef void
  * @param options settings, copied; NULL for all defaults
  * @return NULL on invalid arguments or out of resources
  */
-struct mhd_ws_server *
+MHD_WS_API struct mhd_ws_server *
 mhd_ws_server_create (mhd_ws_message_cb on_message,
                       mhd_ws_close_cb on_close,
                       void *cls,
@@ -148,7 +155,7 @@ mhd_ws_server_create (mhd_ws_message_cb on_message,
  * refused (503) or dropped with 1001. Call it BEFORE MHD_stop_daemon(), and
  * never from a callback. Idempotent.
  */
-void
+MHD_WS_API void
 mhd_ws_server_shutdown (struct mhd_ws_server *ws);
 
 /**
@@ -156,7 +163,7 @@ mhd_ws_server_shutdown (struct mhd_ws_server *ws);
  * Call it AFTER MHD_stop_daemon(): until then, MHD may still run the upgrade
  * handler of a handshake that was in flight, which uses the registry.
  */
-void
+MHD_WS_API void
 mhd_ws_server_destroy (struct mhd_ws_server *ws);
 
 /**
@@ -164,7 +171,7 @@ mhd_ws_server_destroy (struct mhd_ws_server *ws);
  * (GET with "Upgrade: websocket" and an "upgrade" token in "Connection").
  * @param method the method given to the access handler
  */
-bool
+MHD_WS_API bool
 mhd_ws_is_upgrade_request (struct MHD_Connection *connection,
                            const char *method);
 
@@ -175,7 +182,7 @@ mhd_ws_is_upgrade_request (struct MHD_Connection *connection,
  * or "503 Service Unavailable" after mhd_ws_server_shutdown().
  * The value the access handler leaves in *req_cls becomes the connection's req_cls.
  */
-enum MHD_Result
+MHD_WS_API enum MHD_Result
 mhd_ws_upgrade (struct mhd_ws_server *ws,
                 struct MHD_Connection *connection);
 
@@ -184,7 +191,7 @@ mhd_ws_upgrade (struct mhd_ws_server *ws,
  * @return 0 if queued; -1 if the connection is closing or gone, out of memory,
  *         or its queue is full (see mhd_ws_options.on_queue_full)
  */
-int
+MHD_WS_API int
 mhd_ws_send (struct mhd_ws_conn *conn,
              enum mhd_ws_type type,
              const void *data,
@@ -197,7 +204,7 @@ mhd_ws_send (struct mhd_ws_conn *conn,
  * Thread-safe, never blocks on the network.
  * @return the number of connections it was queued for
  */
-int
+MHD_WS_API int
 mhd_ws_broadcast (struct mhd_ws_server *ws,
                   enum mhd_ws_type type,
                   const void *data,
@@ -208,7 +215,7 @@ mhd_ws_broadcast (struct mhd_ws_server *ws,
  * Use it for backpressure: stop producing for a connection while it is high.
  * Thread-safe.
  */
-size_t
+MHD_WS_API size_t
 mhd_ws_queued_bytes (struct mhd_ws_conn *conn);
 
 /**
@@ -217,7 +224,7 @@ mhd_ws_queued_bytes (struct mhd_ws_conn *conn);
  * once the client answers, after close_timeout_ms, or when the socket drops.
  * @return 0 on success, -1 if already closing
  */
-int
+MHD_WS_API int
 mhd_ws_close (struct mhd_ws_conn *conn,
               uint16_t code);
 

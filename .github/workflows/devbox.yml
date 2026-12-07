@@ -48,6 +48,9 @@ jobs:
           devbox run -- cmake --build build -j
           devbox run -- ctest --test-dir build --output-on-failure
 
+      - name: install check (shared library, pkg-config)
+        run: devbox run -- tests/install/run.sh build
+
   autobahn:
     name: autobahn testsuite
     runs-on: ubuntu-latest   # Docker is not available on the macOS runners

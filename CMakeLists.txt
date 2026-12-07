@@ -5,18 +5,32 @@ project(libmicrohttpd-ws VERSION 1.0.0 LANGUAGES C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_EXTENSIONS ON)
 
-option(MHD_WS_HTTPS "Build libmicrohttpd with HTTPS (needs GnuTLS, found with pkg-config)" OFF)
+option(MHD_WS_USE_SYSTEM_MHD "Use an installed libmicrohttpd >= 1.0 (pkg-config) instead of building one" OFF)
+option(MHD_WS_HTTPS "Build the TLS tests; with the bundled libmicrohttpd, build it with HTTPS (needs GnuTLS)" OFF)
+option(BUILD_SHARED_LIBS "Build mhd_ws as a shared library" OFF)
 
 find_package(Threads REQUIRED)
 include(ExternalProject)
+include(GNUInstallDirs)
 
 #############################
 ####### LIBMICROHTTPD #######
 #############################
+if(MHD_WS_USE_SYSTEM_MHD OR MHD_WS_HTTPS)
+  find_package(PkgConfig REQUIRED)
+endif()
+if(MHD_WS_HTTPS)
+  pkg_check_modules(GNUTLS REQUIRED IMPORTED_TARGET gnutls)
+endif()
+
+if(MHD_WS_USE_SYSTEM_MHD)
+  # HTTPS then depends on how that libmicrohttpd was built
+  pkg_check_modules(MHD REQUIRED IMPORTED_TARGET libmicrohttpd>=1.0.0)
+  add_library(libmicrohttpd INTERFACE)
+  target_link_libraries(libmicrohttpd INTERFACE PkgConfig::MHD Threads::Threads)
+else()
 # Upstream release, built static; with MHD_WS_HTTPS it links the system GnuTLS.
 if(MHD_WS_HTTPS)
-  find_package(PkgConfig REQUIRED)
-  pkg_check_modules(GNUTLS REQUIRED IMPORTED_TARGET gnutls)
   set(MHD_HTTPS_FLAG --enable-https)
   set(MHD_EXTRA_LIBS PkgConfig::GNUTLS)
 else()
@@ -47,15 +61,38 @@ set_target_properties(libmicrohttpd PROPERTIES
   INTERFACE_INCLUDE_DIRECTORIES ${MHD_PREFIX}/include
   INTERFACE_LINK_LIBRARIES "${MHD_EXTRA_LIBS};Threads::Threads"
 )
+endif()
 
 #############################
 ########## MHD_WS ###########
 #############################
-add_library(mhd_ws STATIC src/mhd_ws.c src/sha1.c)
-add_dependencies(mhd_ws libmicrohttpd_build)
-target_include_directories(mhd_ws PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_library(mhd_ws src/mhd_ws.c src/sha1.c) # static or shared: BUILD_SHARED_LIBS
+if(NOT MHD_WS_USE_SYSTEM_MHD)
+  add_dependencies(mhd_ws libmicrohttpd_build)
+endif()
+target_include_directories(mhd_ws PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_link_libraries(mhd_ws PUBLIC libmicrohttpd Threads::Threads)
 target_compile_options(mhd_ws PRIVATE -Wall -Wextra -Werror)
+# only the MHD_WS_API functions of mhd_ws.h are exported
+set_target_properties(mhd_ws PROPERTIES
+  C_VISIBILITY_PRESET hidden
+  VERSION ${PROJECT_VERSION}
+  SOVERSION ${PROJECT_VERSION_MAJOR}
+  PUBLIC_HEADER include/mhd_ws.h)
+
+# Install: library, header and mhd_ws.pc. With the bundled libmicrohttpd (a
+# static build in this tree) the installed mhd_ws.pc would point at a
+# libmicrohttpd that is not installed: install with MHD_WS_USE_SYSTEM_MHD=ON.
+install(TARGETS mhd_ws
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+  PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+configure_file(mhd_ws.pc.in mhd_ws.pc @ONLY)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/mhd_ws.pc
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
 
 add_subdirectory(src)
 
