@@ -12,6 +12,7 @@
 #include <gnutls/gnutls.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +28,7 @@ static struct mhd_ws_server *ws;
 static const struct mhd_ws_options ws_opts = {
   .max_queue_bytes = 256 * 1024,
   .close_timeout_ms = 3000, /* long, so a close that waits for it is caught */
+  .max_message_size = 1024 * 1024,
 };
 static uint16_t port;
 static gnutls_certificate_credentials_t xcred;
@@ -162,7 +164,8 @@ tls_close (struct client *c)
 }
 
 
-static void
+/* Write all of p; 0 on success, -1 on error (e.g. the server reset us). */
+static int
 put (struct client *c, const void *p, size_t n)
 {
   const uint8_t *b = p;
@@ -174,10 +177,11 @@ put (struct client *c, const void *p, size_t n)
     if (GNUTLS_E_AGAIN == w || GNUTLS_E_INTERRUPTED == w)
       continue;
     if (w <= 0)
-      return;
+      return -1;
     b += w;
     n -= (size_t) w;
   }
+  return 0;
 }
 
 
@@ -232,12 +236,13 @@ open_wss (struct client *c)
 }
 
 
-static void
+static int
 send_frame (struct client *c, int op, const void *data, size_t len)
 {
   uint8_t h[14], mask[4] = { 0x12, 0x34, 0x56, 0x78 };
   uint8_t *p = malloc (len + 1);
   size_t hl = 2, i;
+  int ret;
 
   h[0] = (uint8_t) (0x80 | op);
   if (len < 126)
@@ -260,9 +265,9 @@ send_frame (struct client *c, int op, const void *data, size_t len)
   hl += 4;
   for (i = 0; i < len; i++)
     p[i] = ((const uint8_t *) data)[i] ^ mask[i % 4];
-  put (c, h, hl);
-  put (c, p, len);
+  ret = ( (0 == put (c, h, hl)) && (0 == put (c, p, len)) ) ? 0 : -1;
   free (p);
+  return ret;
 }
 
 
@@ -393,6 +398,29 @@ test_echo (void)
 }
 
 
+/* A message over max_message_size, still being uploaded when the server
+   answers 1009: the server must read past it and wait for our Close. Closing
+   with the rest unread would reset the TLS connection (no lingering close
+   through MHD's relay), and the client could lose the 1009. */
+static void
+test_too_big_closes_cleanly (void)
+{
+  struct client c;
+  size_t n = 4 * ws_opts.max_message_size;
+  uint8_t *big = calloc (1, n);
+  int before = closed_now ();
+
+  CHECK (0 == open_wss (&c));
+  CHECK (0 == send_frame (&c, 0x2, big, n)); /* fails if the server resets us */
+  CHECK (0 == send_frame (&c, 0x8, "\x03\xF1", 2)); /* our answer to the 1009 */
+  CHECK (1009 == expect_close (&c));
+  CHECK (expect_eof_within_ms (&c, 1000));
+  CHECK (wait_closed (before + 1));
+  tls_close (&c);
+  free (big);
+}
+
+
 /* A client that stops reading: backpressure has to cross MHD's TLS relay
    (socketpair -> MHD buffer -> TLS socket) for the queue cap to trigger. */
 static void
@@ -485,6 +513,7 @@ main (int argc, char **argv)
     fprintf (stderr, "cannot read cert.pem / key.pem in %s\n", argv[1]);
     return 2;
   }
+  signal (SIGPIPE, SIG_IGN); /* a reset connection must fail a CHECK, not kill us */
   gnutls_global_init ();
   gnutls_certificate_allocate_credentials (&xcred);
   snprintf (path, sizeof (path), "%s/cert.pem", argv[1]);
@@ -507,6 +536,7 @@ main (int argc, char **argv)
   port = MHD_get_daemon_info (d, MHD_DAEMON_INFO_BIND_PORT)->port;
 
   test_echo ();
+  test_too_big_closes_cleanly ();
   test_stalled_client_is_dropped ();
   test_shutdown_sends_going_away (d);
 

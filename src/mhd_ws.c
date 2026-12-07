@@ -86,6 +86,7 @@ struct mhd_ws_conn
   uint8_t *rbuf;          /* received bytes not parsed yet */
   size_t rlen, rcap;
   size_t rneed;           /* bytes the frame at the start of rbuf needs */
+  uint64_t rskip;         /* payload bytes to drop unread (an oversized frame) */
   uint8_t *msg;           /* data of the message being assembled */
   size_t msg_len;
   int msg_op;             /* OP_TEXT/OP_BINARY while a fragmented message is open */
@@ -453,6 +454,19 @@ process_input (struct mhd_ws_conn *conn)
     const uint8_t *data;
     size_t data_len;
 
+    if (conn->rskip > 0)
+    {
+      size_t n = (conn->rskip < avail) ? (size_t) conn->rskip : avail;
+
+      off += n;
+      conn->rskip -= n;
+      if (conn->rskip > 0)
+      {
+        conn->rneed = 1;
+        break;
+      }
+      continue;
+    }
     if (avail < 2)
     {
       conn->rneed = 2;
@@ -497,7 +511,23 @@ process_input (struct mhd_ws_conn *conn)
     else
     { ret = MHD_WS_CLOSE_PROTOCOL_ERROR; break; }
     if ( (op < 0x8) && (len > (uint64_t) (max - conn->msg_len)) )
-    { ret = MHD_WS_CLOSE_MESSAGE_TOO_BIG; break; }
+    {
+      /* Answer 1009 but keep reading: drop this payload unbuffered, discard
+         what follows (our Close is out) and wait for the client's Close.
+         Closing with its upload unread would reset the connection, and
+         through MHD's TLS relay there is no lingering close to prevent it. */
+      pthread_mutex_lock (&ws->lock);
+      (void) enqueue_close_locked (conn, MHD_WS_CLOSE_MESSAGE_TOO_BIG);
+      pthread_mutex_unlock (&ws->lock);
+      free (conn->msg);
+      conn->msg = NULL;
+      conn->msg_len = 0;
+      /* continuation frames of this message must still parse */
+      conn->msg_op = fin ? 0 : ((OP_CONT == op) ? conn->msg_op : op);
+      off += hl;
+      conn->rskip = len;
+      continue;
+    }
     if ((uint64_t) (avail - hl) < len)
     {
       conn->rneed = hl + (size_t) len;
