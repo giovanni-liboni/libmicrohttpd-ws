@@ -48,10 +48,6 @@ jobs:
           devbox run -- cmake --build build -j
           devbox run -- ctest --test-dir build --output-on-failure
 
-      - name: show libmicrohttpd configure log (temporary)
-        if: failure()
-        run: grep -n -B5 -A40 'whether GnuTLS is usable' build/libmicrohttpd_build-prefix/src/libmicrohttpd_build-build/config.log | tail -80
-
   autobahn:
     name: autobahn testsuite
     runs-on: ubuntu-latest   # Docker is not available on the macOS runners
