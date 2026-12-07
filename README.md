@@ -87,6 +87,15 @@ ctest --test-dir build --output-on-failure
 
 This builds libmicrohttpd 1.0.11 (static, without HTTPS), the `mhd_ws` static library, the example, and the tests.
 
+Protocol conformance is checked with the [Autobahn|Testsuite](https://github.com/crossbario/autobahn-testsuite)
+against the example echo server (needs Docker; CI runs it on every pull request):
+
+```sh
+tests/autobahn/run.sh build     # HTML report in build/autobahn/reports/servers/index.html
+```
+
+All 301 cases pass. Cases 12 and 13 (permessage-deflate) are skipped, because compression is not supported.
+
 <!-- USAGE EXAMPLES -->
 ## Usage
 

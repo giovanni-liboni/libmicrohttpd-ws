@@ -1,0 +1,7 @@
+{
+  "outdir": "./reports/servers",
+  "servers": [{ "agent": "mhd_ws", "url": "ws://SERVER" }],
+  "cases": ["*"],
+  "exclude-cases": ["12.*", "13.*"],
+  "exclude-agent-cases": {}
+}
