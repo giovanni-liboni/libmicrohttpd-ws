@@ -82,7 +82,7 @@ set_target_properties(mhd_ws PROPERTIES
   SOVERSION ${PROJECT_VERSION_MAJOR}
   PUBLIC_HEADER include/mhd_ws.h)
 
-# Install: library, header and mhd_ws.pc. With the bundled libmicrohttpd (a
+# Install: library, header, mhd_ws.pc (and the CMake package). With the bundled libmicrohttpd (a
 # static build in this tree) the installed mhd_ws.pc would point at a
 # libmicrohttpd that is not installed: install with MHD_WS_USE_SYSTEM_MHD=ON.
 install(TARGETS mhd_ws
@@ -93,6 +93,18 @@ install(TARGETS mhd_ws
 configure_file(mhd_ws.pc.in mhd_ws.pc @ONLY)
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/mhd_ws.pc
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+
+# CMake package (find_package(mhd_ws), target mhd_ws::mhd_ws): only with the
+# system libmicrohttpd, which mhd_wsConfig.cmake finds again with pkg-config.
+if(MHD_WS_USE_SYSTEM_MHD)
+  include(CMakePackageConfigHelpers)
+  set(MHD_WS_CMAKE_DIR ${CMAKE_INSTALL_LIBDIR}/cmake/mhd_ws)
+  install(TARGETS mhd_ws libmicrohttpd EXPORT mhd_wsTargets)
+  install(EXPORT mhd_wsTargets NAMESPACE mhd_ws:: DESTINATION ${MHD_WS_CMAKE_DIR})
+  write_basic_package_version_file(mhd_wsConfigVersion.cmake COMPATIBILITY SameMajorVersion)
+  install(FILES cmake/mhd_wsConfig.cmake ${CMAKE_CURRENT_BINARY_DIR}/mhd_wsConfigVersion.cmake
+    DESTINATION ${MHD_WS_CMAKE_DIR})
+endif()
 
 add_subdirectory(src)
 
