@@ -105,6 +105,30 @@ tests/autobahn/run.sh build tls   # wss://, needs -DMHD_WS_HTTPS=ON; report in b
 
 All 301 cases pass, over both `ws://` and `wss://`. Cases 12 and 13 (permessage-deflate) are skipped, because compression is not supported.
 
+### Install
+
+`mhd_ws` installs as a static (default) or shared library with a pkg-config file and a CMake package. Build it
+against an installed libmicrohttpd >= 1.0, so that both refer to a libmicrohttpd that is actually installed:
+
+```sh
+cmake -S . -B build -DMHD_WS_USE_SYSTEM_MHD=ON -DBUILD_SHARED_LIBS=ON -DCMAKE_INSTALL_PREFIX=/usr/local
+cmake --build build -j
+sudo cmake --install build      # lib/libmhd_ws.so.1, include/mhd_ws.h, lib/pkgconfig/mhd_ws.pc
+```
+
+Then build applications with `pkg-config --cflags --libs mhd_ws`, or in CMake:
+
+```cmake
+find_package(mhd_ws 1.0 REQUIRED)   # finds libmicrohttpd with pkg-config
+target_link_libraries(app PRIVATE mhd_ws::mhd_ws)
+```
+
+With `MHD_WS_USE_SYSTEM_MHD=ON`, HTTPS support depends on how that libmicrohttpd was built. The shared library
+exports only the functions in `mhd_ws.h`. `tests/install/run.sh build` checks the whole flow: libmicrohttpd
+installed as a shared library, `mhd_ws` built shared against it with the tests, then the install, the exported
+symbols, and programs built with pkg-config and with `find_package`. If `build` was configured with
+`MHD_WS_HTTPS=ON`, all of it uses HTTPS: libmicrohttpd, the TLS tests and the programs.
+
 <!-- USAGE EXAMPLES -->
 ## Usage
 

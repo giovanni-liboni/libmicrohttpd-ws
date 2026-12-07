@@ -1,0 +1,11 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: mhd_ws
+Description: WebSocket (RFC 6455) server support for GNU libmicrohttpd
+Version: @PROJECT_VERSION@
+Requires: libmicrohttpd >= 1.0.0
+Libs: -L${libdir} -lmhd_ws
+Libs.private: -pthread
+Cflags: -I${includedir}
