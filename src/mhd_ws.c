@@ -86,12 +86,14 @@ struct mhd_ws_conn
   uint8_t *rbuf;          /* received bytes not parsed yet */
   size_t rlen, rcap;
   size_t rneed;           /* bytes the frame at the start of rbuf needs */
+  uint64_t rskip;         /* payload bytes to drop unread (an oversized frame) */
   uint8_t *msg;           /* data of the message being assembled */
   size_t msg_len;
   int msg_op;             /* OP_TEXT/OP_BINARY while a fragmented message is open */
   bool fresh;             /* rbuf holds bytes MHD read past the request */
   bool input_done;        /* peer sent Close, or a protocol error: input is drained */
   bool lingering;         /* closing handshake done: waiting for EOF */
+  bool relayed;           /* MHD's TLS socketpair, not the client's TCP socket */
   uint64_t deadline;      /* closing/linger deadline (ms), 0 = none */
 
   /* guarded by ws->lock */
@@ -452,6 +454,19 @@ process_input (struct mhd_ws_conn *conn)
     const uint8_t *data;
     size_t data_len;
 
+    if (conn->rskip > 0)
+    {
+      size_t n = (conn->rskip < avail) ? (size_t) conn->rskip : avail;
+
+      off += n;
+      conn->rskip -= n;
+      if (conn->rskip > 0)
+      {
+        conn->rneed = 1;
+        break;
+      }
+      continue;
+    }
     if (avail < 2)
     {
       conn->rneed = 2;
@@ -496,7 +511,23 @@ process_input (struct mhd_ws_conn *conn)
     else
     { ret = MHD_WS_CLOSE_PROTOCOL_ERROR; break; }
     if ( (op < 0x8) && (len > (uint64_t) (max - conn->msg_len)) )
-    { ret = MHD_WS_CLOSE_MESSAGE_TOO_BIG; break; }
+    {
+      /* Answer 1009 but keep reading: drop this payload unbuffered, discard
+         what follows (our Close is out) and wait for the client's Close.
+         Closing with its upload unread would reset the connection, and
+         through MHD's TLS relay there is no lingering close to prevent it. */
+      pthread_mutex_lock (&ws->lock);
+      (void) enqueue_close_locked (conn, MHD_WS_CLOSE_MESSAGE_TOO_BIG);
+      pthread_mutex_unlock (&ws->lock);
+      free (conn->msg);
+      conn->msg = NULL;
+      conn->msg_len = 0;
+      /* continuation frames of this message must still parse */
+      conn->msg_op = fin ? 0 : ((OP_CONT == op) ? conn->msg_op : op);
+      off += hl;
+      conn->rskip = len;
+      continue;
+    }
     if ((uint64_t) (avail - hl) < len)
     {
       conn->rneed = hl + (size_t) len;
@@ -719,6 +750,9 @@ update_state_locked (struct mhd_ws_conn *conn, uint64_t now)
       conn->deadline = now + opt->close_timeout_ms;
     return now < conn->deadline;
   }
+  if (conn->relayed)
+    return false; /* MHD flushes our data and closes TLS; a half-close would
+                     not reach the client, which waits for us to close first */
   if (! conn->lingering)
   {
     /* Lingering close: closing with unread input sends a TCP RST, which can
@@ -891,6 +925,18 @@ setup_socket (MHD_socket sock)
 }
 
 
+static bool
+is_tcp (MHD_socket sock)
+{
+  struct sockaddr_storage a;
+  socklen_t len = sizeof (a);
+
+  if (0 != getsockname (sock, (struct sockaddr *) &a, &len))
+    return true; /* unknown: keep the TCP behaviour (lingering close) */
+  return (AF_INET == a.ss_family) || (AF_INET6 == a.ss_family);
+}
+
+
 /* MHD_UpgradeHandler: runs on an MHD thread, must not block. */
 static void
 on_upgraded (void *cls,
@@ -912,6 +958,7 @@ on_upgraded (void *cls,
     conn->sock = sock;
     conn->urh = urh;
     conn->req_cls = req_cls;
+    conn->relayed = ! is_tcp (sock);
     if (extra_in_size > 0)
     {
       /* bytes MHD read past the request: parsed first, as if just received */

@@ -70,6 +70,7 @@ Not supported: extensions (e.g. `permessage-deflate`), subprotocol negotiation, 
 ### Prerequisites
 
 * CMake >= 3.16, make, a C11 compiler, pkg-config
+* For HTTPS only: GnuTLS (development files)
 * Network access at configure time: CMake downloads `libmicrohttpd-1.0.11.tar.gz` from ftp.gnu.org and checks its SHA-256
 
 The [devbox](https://www.jetify.com/devbox) environment in this repository provides all of them:
@@ -87,14 +88,22 @@ ctest --test-dir build --output-on-failure
 
 This builds libmicrohttpd 1.0.11 (static, without HTTPS), the `mhd_ws` static library, the example, and the tests.
 
+For HTTPS and `wss://`, configure with `-DMHD_WS_HTTPS=ON`. This builds libmicrohttpd with GnuTLS (found with
+pkg-config) and adds the TLS tests:
+
+```sh
+cmake -S . -B build -DMHD_WS_HTTPS=ON
+```
+
 Protocol conformance is checked with the [Autobahn|Testsuite](https://github.com/crossbario/autobahn-testsuite)
 against the example echo server (needs Docker; CI runs it on every pull request):
 
 ```sh
-tests/autobahn/run.sh build     # HTML report in build/autobahn/reports/servers/index.html
+tests/autobahn/run.sh build       # ws://,  report in build/autobahn/reports/servers/index.html
+tests/autobahn/run.sh build tls   # wss://, needs -DMHD_WS_HTTPS=ON; report in build/autobahn-tls/
 ```
 
-All 301 cases pass. Cases 12 and 13 (permessage-deflate) are skipped, because compression is not supported.
+All 301 cases pass, over both `ws://` and `wss://`. Cases 12 and 13 (permessage-deflate) are skipped, because compression is not supported.
 
 <!-- USAGE EXAMPLES -->
 ## Usage
@@ -183,7 +192,26 @@ works like a browser's `bufferedAmount`. Wait while it is high, instead of relyi
 cmake --build build --target run_main
 ```
 
-Then open [localhost:9090](http://localhost:9090). Or run `build/src/example/main PORT [WWW_DIR]` directly.
+Then open [localhost:9090](http://localhost:9090). Or run `build/src/example/main PORT [WWW_DIR [CERT KEY]]` directly.
+
+### HTTPS
+
+Nothing changes in the WebSocket code: start the daemon with `MHD_USE_TLS` and a certificate, as for any
+libmicrohttpd HTTPS server, and clients connect with `wss://`:
+
+```c
+d = MHD_start_daemon (MHD_USE_TLS | MHD_ALLOW_UPGRADE | MHD_USE_AUTO | MHD_USE_INTERNAL_POLLING_THREAD,
+                      443, NULL, NULL, &handler, NULL,
+                      MHD_OPTION_HTTPS_MEM_CERT, cert_pem,
+                      MHD_OPTION_HTTPS_MEM_KEY, key_pem,
+                      MHD_OPTION_END);
+```
+
+With TLS, libmicrohttpd decrypts in its own thread and relays the bytes through a local socket pair. Each message
+therefore takes one extra copy, and `mhd_ws_queued_bytes` does not count what libmicrohttpd buffers in the relay
+(about 64 KiB per connection, as measured in the tests). The example serves HTTPS with
+`build/src/example/main 9090 src/example/www tests/tls/cert.pem tests/tls/key.pem`. That certificate is
+self-signed and for tests only.
 
 <!-- CONTRIBUTING -->
 ## Contributing

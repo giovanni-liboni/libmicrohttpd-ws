@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: LGPL-2.1-only
  *
  * Example: static files from a web root + a WebSocket echo server.
- *   main PORT [WWW_DIR]      (WWW_DIR defaults to ./example/www)
+ *   main PORT [WWW_DIR [CERT KEY]]
+ * WWW_DIR defaults to ./example/www. With CERT and KEY (PEM files) it serves
+ * HTTPS and wss:// (libmicrohttpd must be built with HTTPS: -DMHD_WS_HTTPS=ON).
  */
 #include <mhd_ws.h>
 
@@ -108,6 +110,32 @@ serve_file (struct MHD_Connection *connection, const char *url)
 }
 
 
+/* Read a whole file into a NUL-terminated buffer (PEM for MHD), or NULL. */
+static char *
+read_file (const char *path)
+{
+  FILE *f = fopen (path, "rb");
+  char *buf = NULL;
+  long n;
+
+  if (NULL == f)
+    return NULL;
+  if ( (0 == fseek (f, 0, SEEK_END)) && (0 <= (n = ftell (f))) &&
+       (0 == fseek (f, 0, SEEK_SET)) && (NULL != (buf = malloc ((size_t) n + 1))) )
+  {
+    if ((size_t) n == fread (buf, 1, (size_t) n, f))
+      buf[n] = '\0';
+    else
+    {
+      free (buf);
+      buf = NULL;
+    }
+  }
+  fclose (f);
+  return buf;
+}
+
+
 static enum MHD_Result
 handle_request (void *cls, struct MHD_Connection *connection,
                 const char *url, const char *method, const char *version,
@@ -129,13 +157,27 @@ int
 main (int argc, char *const *argv)
 {
   struct MHD_Daemon *daemon;
+  char *cert = NULL, *key = NULL;
+  unsigned int flags = MHD_ALLOW_UPGRADE | MHD_USE_AUTO
+                       | MHD_USE_INTERNAL_POLLING_THREAD | MHD_USE_ERROR_LOG;
 
-  if ( (argc < 2) || (argc > 3) )
+  if ( (argc < 2) || (4 == argc) || (argc > 5) )
   {
-    fprintf (stderr, "usage: %s PORT [WWW_DIR]\n", argv[0]);
+    fprintf (stderr, "usage: %s PORT [WWW_DIR [CERT KEY]]\n", argv[0]);
     return 1;
   }
-  if (NULL == realpath ((3 == argc) ? argv[2] : "example/www", www_root))
+  if (5 == argc)
+  {
+    cert = read_file (argv[3]);
+    key = read_file (argv[4]);
+    if ( (NULL == cert) || (NULL == key) )
+    {
+      fprintf (stderr, "cannot read %s or %s\n", argv[3], argv[4]);
+      return 1;
+    }
+    flags |= MHD_USE_TLS;
+  }
+  if (NULL == realpath ((argc >= 3) ? argv[2] : "example/www", www_root))
   {
     perror ("web root");
     return 1;
@@ -143,23 +185,30 @@ main (int argc, char *const *argv)
   ws = mhd_ws_server_create (&echo, NULL, NULL, NULL); /* default limits */
   if (NULL == ws)
     return 1;
-  daemon = MHD_start_daemon (MHD_ALLOW_UPGRADE | MHD_USE_AUTO
-                             | MHD_USE_INTERNAL_POLLING_THREAD
-                             | MHD_USE_ERROR_LOG,
-                             (uint16_t) atoi (argv[1]), NULL, NULL,
-                             &handle_request, NULL, MHD_OPTION_END);
+  /* the HTTPS options are only valid (and only known) with TLS */
+  if (NULL != cert)
+    daemon = MHD_start_daemon (flags, (uint16_t) atoi (argv[1]), NULL, NULL,
+                               &handle_request, NULL,
+                               MHD_OPTION_HTTPS_MEM_CERT, cert,
+                               MHD_OPTION_HTTPS_MEM_KEY, key,
+                               MHD_OPTION_END);
+  else
+    daemon = MHD_start_daemon (flags, (uint16_t) atoi (argv[1]), NULL, NULL,
+                               &handle_request, NULL, MHD_OPTION_END);
   if (NULL == daemon)
   {
     fprintf (stderr, "cannot start the daemon on port %s\n", argv[1]);
     mhd_ws_server_destroy (ws); /* no daemon ran: nothing can be in flight */
     return 1;
   }
-  printf ("Serving %s on http://localhost:%s - press Enter to stop\n",
-          www_root, argv[1]);
+  printf ("Serving %s on %s://localhost:%s - press Enter to stop\n",
+          www_root, (NULL != cert) ? "https" : "http", argv[1]);
   (void) getc (stdin);
 
   mhd_ws_server_shutdown (ws); /* before MHD_stop_daemon */
   MHD_stop_daemon (daemon);
   mhd_ws_server_destroy (ws);  /* after it */
+  free (cert); /* MHD keeps no reference after stop */
+  free (key);
   return 0;
 }
