@@ -19,9 +19,16 @@ if(MHD_WS_HTTPS)
   pkg_check_modules(GNUTLS REQUIRED IMPORTED_TARGET gnutls)
   set(MHD_HTTPS_FLAG --enable-https)
   set(MHD_EXTRA_LIBS PkgConfig::GNUTLS)
+  # Hand configure the flags CMake found: its own pkg-config probe fails when
+  # gnutls.pc lists private dependencies without .pc files (e.g. Nix on Linux).
+  string(REPLACE ";" " " _gnutls_libs "${GNUTLS_LDFLAGS}")
+  string(REPLACE ";" " " _gnutls_cflags "${GNUTLS_CFLAGS}")
+  set(MHD_CONFIGURE_ENV ${CMAKE_COMMAND} -E env
+      "GNUTLS_CFLAGS=${_gnutls_cflags}" "GNUTLS_LIBS=${_gnutls_libs}")
 else()
   set(MHD_HTTPS_FLAG --disable-https)
   set(MHD_EXTRA_LIBS)
+  set(MHD_CONFIGURE_ENV)
 endif()
 set(MHD_VERSION 1.0.11)
 set(MHD_PREFIX ${CMAKE_BINARY_DIR}/libmicrohttpd)
@@ -32,7 +39,7 @@ ExternalProject_Add(libmicrohttpd_build
   URL_HASH SHA256=f227a044b75688e449b58ddedf0582255cc562899ff69f173a8ef76439744b4e
   DOWNLOAD_EXTRACT_TIMESTAMP ON
   INSTALL_DIR ${MHD_PREFIX}
-  CONFIGURE_COMMAND <SOURCE_DIR>/configure --prefix=<INSTALL_DIR>
+  CONFIGURE_COMMAND ${MHD_CONFIGURE_ENV} <SOURCE_DIR>/configure --prefix=<INSTALL_DIR>
     --disable-shared --enable-static --with-pic
     ${MHD_HTTPS_FLAG} --disable-curl --disable-doc --disable-examples --disable-tools
   BUILD_COMMAND make -j4
