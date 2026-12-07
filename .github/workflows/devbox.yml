@@ -44,7 +44,7 @@ jobs:
 
       - name: build and test
         run: |
-          devbox run -- cmake -S . -B build
+          devbox run -- cmake -S . -B build -DMHD_WS_HTTPS=ON
           devbox run -- cmake --build build -j
           devbox run -- ctest --test-dir build --output-on-failure
 
@@ -61,16 +61,21 @@ jobs:
 
       - name: build
         run: |
-          devbox run -- cmake -S . -B build
+          devbox run -- cmake -S . -B build -DMHD_WS_HTTPS=ON
           devbox run -- cmake --build build -j --target main
 
-      - name: run autobahn fuzzingclient
+      - name: run autobahn fuzzingclient (ws://)
         run: devbox run -- tests/autobahn/run.sh build
+
+      - name: run autobahn fuzzingclient (wss://)
+        run: devbox run -- tests/autobahn/run.sh build tls
 
       - name: upload report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: autobahn-report
-          path: build/autobahn
+          path: |
+            build/autobahn
+            build/autobahn-tls
           if-no-files-found: ignore

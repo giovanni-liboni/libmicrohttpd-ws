@@ -13,3 +13,6 @@ CMakeCache.txt
 **Makefile
 .devbox/
 .direnv/
+build-*/
+# test-only TLS fixtures (a global *.pem ignore is common)
+!tests/tls/*.pem

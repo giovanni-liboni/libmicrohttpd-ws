@@ -365,6 +365,122 @@
         }
       }
     },
+    "gnutls@3.8.13": {
+      "last_modified": "2026-12-01T11:01:33Z",
+      "resolved": "github:NixOS/nixpkgs/0239e8531fa85b5e6c75eb4bac462c20a9aae230#gnutls",
+      "source": "devbox-search",
+      "version": "3.8.13",
+      "systems": {
+        "aarch64-darwin": {
+          "outputs": [
+            {
+              "name": "bin",
+              "path": "/nix/store/rmf4iaahn4mjwyjj3z6z82ajsnmzhf6f-gnutls-3.8.13-bin",
+              "default": true
+            },
+            {
+              "name": "man",
+              "path": "/nix/store/mjwmlr9aasayfzikjivbnq0v15c0d5wm-gnutls-3.8.13-man",
+              "default": true
+            },
+            {
+              "name": "dev",
+              "path": "/nix/store/lsz7qn5iqhl68z66r26bp6pa2ms19m1q-gnutls-3.8.13-dev"
+            },
+            {
+              "name": "devdoc",
+              "path": "/nix/store/1vi7sca265zdkiwizs29hr0sfa3wkwh8-gnutls-3.8.13-devdoc"
+            },
+            {
+              "name": "out",
+              "path": "/nix/store/a34af5ifgljh6fvns3jyhbzw58c9v8l4-gnutls-3.8.13"
+            }
+          ],
+          "store_path": "/nix/store/rmf4iaahn4mjwyjj3z6z82ajsnmzhf6f-gnutls-3.8.13-bin"
+        },
+        "aarch64-linux": {
+          "outputs": [
+            {
+              "name": "bin",
+              "path": "/nix/store/qn9037pk9n4b2y5i3knkj8dpjyals9zq-gnutls-3.8.13-bin",
+              "default": true
+            },
+            {
+              "name": "man",
+              "path": "/nix/store/0k88qx6awq37h3r3wblf1kd5x25d4p1m-gnutls-3.8.13-man",
+              "default": true
+            },
+            {
+              "name": "dev",
+              "path": "/nix/store/67gh8zx0v9ssczj04y3yil8v3is5ady1-gnutls-3.8.13-dev"
+            },
+            {
+              "name": "devdoc",
+              "path": "/nix/store/525dnalrwdiihh6xvqsh3g7pxdjqdssw-gnutls-3.8.13-devdoc"
+            },
+            {
+              "name": "out",
+              "path": "/nix/store/k8vx0nqhs7l9541641m3s2c84qpkni7a-gnutls-3.8.13"
+            }
+          ],
+          "store_path": "/nix/store/qn9037pk9n4b2y5i3knkj8dpjyals9zq-gnutls-3.8.13-bin"
+        },
+        "x86_64-darwin": {
+          "outputs": [
+            {
+              "name": "bin",
+              "path": "/nix/store/862ck6hlg6yb4fiw9jqvib7k145d3rp9-gnutls-3.8.13-bin",
+              "default": true
+            },
+            {
+              "name": "man",
+              "path": "/nix/store/d9ac989hl94vc58d869f8mnzdf7bn5gz-gnutls-3.8.13-man",
+              "default": true
+            },
+            {
+              "name": "dev",
+              "path": "/nix/store/yajdkj40ys3jbkvds4wsxjq65fnmw2f0-gnutls-3.8.13-dev"
+            },
+            {
+              "name": "devdoc",
+              "path": "/nix/store/k53nbvpa4wg15l41ygghk9wakdi38pmm-gnutls-3.8.13-devdoc"
+            },
+            {
+              "name": "out",
+              "path": "/nix/store/nv22ycfp6rkp57fpvwafvs58jcahmzn2-gnutls-3.8.13"
+            }
+          ],
+          "store_path": "/nix/store/862ck6hlg6yb4fiw9jqvib7k145d3rp9-gnutls-3.8.13-bin"
+        },
+        "x86_64-linux": {
+          "outputs": [
+            {
+              "name": "bin",
+              "path": "/nix/store/avmj695lszmph238adiw0xaap8nb5w8p-gnutls-3.8.13-bin",
+              "default": true
+            },
+            {
+              "name": "man",
+              "path": "/nix/store/kvvmbj4mwadbq80z9jw9bcrzv5pmgbh3-gnutls-3.8.13-man",
+              "default": true
+            },
+            {
+              "name": "dev",
+              "path": "/nix/store/v0za5igd1aqm9iv4aq1mf9mh8lpi4fmd-gnutls-3.8.13-dev"
+            },
+            {
+              "name": "devdoc",
+              "path": "/nix/store/5xk332g95x8j1qgyn7zsl1v543ri99bk-gnutls-3.8.13-devdoc"
+            },
+            {
+              "name": "out",
+              "path": "/nix/store/hga3z24jkdrp5dlcykaxb8a73mc01579-gnutls-3.8.13"
+            }
+          ],
+          "store_path": "/nix/store/avmj695lszmph238adiw0xaap8nb5w8p-gnutls-3.8.13-bin"
+        }
+      }
+    },
     "libtool@2.5.4": {
       "last_modified": "2026-04-23T13:07:47Z",
       "resolved": "github:NixOS/nixpkgs/01fbdeef22b76df85ea168fbfe1bfd9e63681b30#libtool",
