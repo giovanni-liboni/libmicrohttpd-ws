@@ -365,119 +365,119 @@
         }
       }
     },
-    "gnutls@3.8.13": {
-      "last_modified": "2026-12-01T11:01:33Z",
-      "resolved": "github:NixOS/nixpkgs/0239e8531fa85b5e6c75eb4bac462c20a9aae230#gnutls",
+    "gnutls@3.8.11": {
+      "last_modified": "2026-02-19T06:30:45Z",
+      "resolved": "github:NixOS/nixpkgs/724cf38d99ba81fbb4a347081db93e2e3a9bc2ae#gnutls",
       "source": "devbox-search",
-      "version": "3.8.13",
+      "version": "3.8.11",
       "systems": {
         "aarch64-darwin": {
           "outputs": [
             {
               "name": "bin",
-              "path": "/nix/store/rmf4iaahn4mjwyjj3z6z82ajsnmzhf6f-gnutls-3.8.13-bin",
+              "path": "/nix/store/ykiwk92vs79zi9m2za7kq1v4s85cw912-gnutls-3.8.11-bin",
               "default": true
             },
             {
               "name": "man",
-              "path": "/nix/store/mjwmlr9aasayfzikjivbnq0v15c0d5wm-gnutls-3.8.13-man",
+              "path": "/nix/store/2wxiyq9qc6xmw3h6mbbmyhpfayw8d90q-gnutls-3.8.11-man",
               "default": true
             },
             {
               "name": "dev",
-              "path": "/nix/store/lsz7qn5iqhl68z66r26bp6pa2ms19m1q-gnutls-3.8.13-dev"
+              "path": "/nix/store/vnj8h68vnjcvj4qvpxa80wd12v3i9l9m-gnutls-3.8.11-dev"
             },
             {
               "name": "devdoc",
-              "path": "/nix/store/1vi7sca265zdkiwizs29hr0sfa3wkwh8-gnutls-3.8.13-devdoc"
+              "path": "/nix/store/rfw2cp1kb3wbnbxji14rqyj1jkxpyd9n-gnutls-3.8.11-devdoc"
             },
             {
               "name": "out",
-              "path": "/nix/store/a34af5ifgljh6fvns3jyhbzw58c9v8l4-gnutls-3.8.13"
+              "path": "/nix/store/0pilgrpn2sg23jjsaclciva375zlb8i2-gnutls-3.8.11"
             }
           ],
-          "store_path": "/nix/store/rmf4iaahn4mjwyjj3z6z82ajsnmzhf6f-gnutls-3.8.13-bin"
+          "store_path": "/nix/store/ykiwk92vs79zi9m2za7kq1v4s85cw912-gnutls-3.8.11-bin"
         },
         "aarch64-linux": {
           "outputs": [
             {
               "name": "bin",
-              "path": "/nix/store/qn9037pk9n4b2y5i3knkj8dpjyals9zq-gnutls-3.8.13-bin",
+              "path": "/nix/store/civma1b6rc23bnclc52d1lrw7v8rnwdj-gnutls-3.8.11-bin",
               "default": true
             },
             {
               "name": "man",
-              "path": "/nix/store/0k88qx6awq37h3r3wblf1kd5x25d4p1m-gnutls-3.8.13-man",
+              "path": "/nix/store/7m24n2gac05p3h0h08fx1cy3f4zwhysp-gnutls-3.8.11-man",
               "default": true
             },
             {
               "name": "dev",
-              "path": "/nix/store/67gh8zx0v9ssczj04y3yil8v3is5ady1-gnutls-3.8.13-dev"
+              "path": "/nix/store/glnay7w5176mzqgnshxldf9vmppzlqij-gnutls-3.8.11-dev"
             },
             {
               "name": "devdoc",
-              "path": "/nix/store/525dnalrwdiihh6xvqsh3g7pxdjqdssw-gnutls-3.8.13-devdoc"
+              "path": "/nix/store/8m7p7181426hgxvbmlrip8kh53ym4ji0-gnutls-3.8.11-devdoc"
             },
             {
               "name": "out",
-              "path": "/nix/store/k8vx0nqhs7l9541641m3s2c84qpkni7a-gnutls-3.8.13"
+              "path": "/nix/store/yj9z71lk6fil9cmdv34ik7l7ngw3whgj-gnutls-3.8.11"
             }
           ],
-          "store_path": "/nix/store/qn9037pk9n4b2y5i3knkj8dpjyals9zq-gnutls-3.8.13-bin"
+          "store_path": "/nix/store/civma1b6rc23bnclc52d1lrw7v8rnwdj-gnutls-3.8.11-bin"
         },
         "x86_64-darwin": {
           "outputs": [
             {
               "name": "bin",
-              "path": "/nix/store/862ck6hlg6yb4fiw9jqvib7k145d3rp9-gnutls-3.8.13-bin",
+              "path": "/nix/store/hl7byrbg855rd0b7bwpvy14jdp13qdwr-gnutls-3.8.11-bin",
               "default": true
             },
             {
               "name": "man",
-              "path": "/nix/store/d9ac989hl94vc58d869f8mnzdf7bn5gz-gnutls-3.8.13-man",
+              "path": "/nix/store/pj7xbdmpq1lcrjppx9qgl2ggv9ajlhrv-gnutls-3.8.11-man",
               "default": true
             },
             {
-              "name": "dev",
-              "path": "/nix/store/yajdkj40ys3jbkvds4wsxjq65fnmw2f0-gnutls-3.8.13-dev"
-            },
-            {
               "name": "devdoc",
-              "path": "/nix/store/k53nbvpa4wg15l41ygghk9wakdi38pmm-gnutls-3.8.13-devdoc"
+              "path": "/nix/store/f0gmlhgv79lkl4m91sgbjc3k66d8kq8d-gnutls-3.8.11-devdoc"
             },
             {
               "name": "out",
-              "path": "/nix/store/nv22ycfp6rkp57fpvwafvs58jcahmzn2-gnutls-3.8.13"
+              "path": "/nix/store/2ppd45xkqdsg8syrs55ndwq7r37n67zw-gnutls-3.8.11"
+            },
+            {
+              "name": "dev",
+              "path": "/nix/store/df25a8w0vwnmxaq2s1viiy7bgcdj89yk-gnutls-3.8.11-dev"
             }
           ],
-          "store_path": "/nix/store/862ck6hlg6yb4fiw9jqvib7k145d3rp9-gnutls-3.8.13-bin"
+          "store_path": "/nix/store/hl7byrbg855rd0b7bwpvy14jdp13qdwr-gnutls-3.8.11-bin"
         },
         "x86_64-linux": {
           "outputs": [
             {
               "name": "bin",
-              "path": "/nix/store/avmj695lszmph238adiw0xaap8nb5w8p-gnutls-3.8.13-bin",
+              "path": "/nix/store/vpcr67np8mn3p5vqpg5acynryngd3k09-gnutls-3.8.11-bin",
               "default": true
             },
             {
               "name": "man",
-              "path": "/nix/store/kvvmbj4mwadbq80z9jw9bcrzv5pmgbh3-gnutls-3.8.13-man",
+              "path": "/nix/store/550wl2yb90li5lf5x915w7x104z7sp77-gnutls-3.8.11-man",
               "default": true
             },
             {
               "name": "dev",
-              "path": "/nix/store/v0za5igd1aqm9iv4aq1mf9mh8lpi4fmd-gnutls-3.8.13-dev"
+              "path": "/nix/store/j71zy851m3z1g1y8krnz0pgmfgj2jpzc-gnutls-3.8.11-dev"
             },
             {
               "name": "devdoc",
-              "path": "/nix/store/5xk332g95x8j1qgyn7zsl1v543ri99bk-gnutls-3.8.13-devdoc"
+              "path": "/nix/store/yh1wp2q7va4g7qc7513gmpgcw1160kkj-gnutls-3.8.11-devdoc"
             },
             {
               "name": "out",
-              "path": "/nix/store/hga3z24jkdrp5dlcykaxb8a73mc01579-gnutls-3.8.13"
+              "path": "/nix/store/hr16jj6ll2c5j9b81y47cm05zyb6pbqb-gnutls-3.8.11"
             }
           ],
-          "store_path": "/nix/store/avmj695lszmph238adiw0xaap8nb5w8p-gnutls-3.8.13-bin"
+          "store_path": "/nix/store/vpcr67np8mn3p5vqpg5acynryngd3k09-gnutls-3.8.11-bin"
         }
       }
     },

@@ -10,7 +10,7 @@
     "gcc":        "15.2.0",
     "python3":    "3.12.8",
     "gnutls": {
-      "version": "3.8.13",
+      "version": "3.8.11",
       "outputs": ["out", "dev"]
     }
   },
