@@ -6,7 +6,6 @@ on:
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:
-  pull_request:  # TEMP
 permissions:
   contents: read
   actions: read  # the corpus of earlier runs is kept as an artifact
@@ -29,6 +28,6 @@ jobs:
         uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1  # v1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          fuzz-seconds: 120  # TEMP
+          fuzz-seconds: 3600
           mode: batch
           sanitizer: ${{ matrix.sanitizer }}
