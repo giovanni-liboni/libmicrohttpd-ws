@@ -109,10 +109,14 @@ jobs:
           cd build-fuzz
           ./fuzz_frames -max_total_time=120 -print_final_stats=1 corpus ../tests/fuzz/corpus
 
-      - name: upload crash
+      - name: upload failing input
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: fuzz-crash
-          path: build-fuzz/crash-*
+          name: fuzz-failure
+          path: |
+            build-fuzz/crash-*
+            build-fuzz/oom-*
+            build-fuzz/leak-*
+            build-fuzz/timeout-*
           if-no-files-found: ignore
