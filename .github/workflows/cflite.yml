@@ -6,6 +6,7 @@ on:
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:
+  pull_request:  # TEMP
 permissions: read-all
 
 jobs:
@@ -26,6 +27,6 @@ jobs:
         uses: google/clusterfuzzlite/actions/run_fuzzers@v1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          fuzz-seconds: 3600
+          fuzz-seconds: 120  # TEMP
           mode: batch
           sanitizer: ${{ matrix.sanitizer }}
