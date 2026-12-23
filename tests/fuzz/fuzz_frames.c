@@ -69,6 +69,7 @@ LLVMFuzzerTestOneInput (const uint8_t *data, size_t size)
     /* what stays buffered is one incomplete frame, never above the limit */
     assert ( (0 == conn.rlen) || (conn.rlen < conn.rneed) );
     assert (conn.rneed <= server.opt.max_message_size + 14);
+    assert (conn.msg_cap <= server.opt.max_message_size);
   }
   pthread_mutex_lock (&server.lock);
   discard_queue_locked (&conn, false);
