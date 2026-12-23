@@ -89,7 +89,7 @@ struct mhd_ws_conn
   size_t rneed;           /* bytes the frame at the start of rbuf needs */
   uint64_t rskip;         /* payload bytes to drop unread (an oversized frame) */
   uint8_t *msg;           /* data of the message being assembled */
-  size_t msg_len;
+  size_t msg_len, msg_cap;
   int msg_op;             /* OP_TEXT/OP_BINARY while a fragmented message is open */
   bool fresh;             /* rbuf holds bytes MHD read past the request */
   bool input_done;        /* peer sent Close, or a protocol error: input is drained */
@@ -524,7 +524,7 @@ process_input (struct mhd_ws_conn *conn)
       pthread_mutex_unlock (&ws->lock);
       free (conn->msg);
       conn->msg = NULL;
-      conn->msg_len = 0;
+      conn->msg_len = conn->msg_cap = 0;
       /* continuation frames of this message must still parse */
       conn->msg_op = fin ? 0 : ((OP_CONT == op) ? conn->msg_op : op);
       off += hl;
@@ -572,10 +572,22 @@ process_input (struct mhd_ws_conn *conn)
     {
       if (len > 0)
       {
-        uint8_t *grown = realloc (conn->msg, conn->msg_len + (size_t) len);
+        if (conn->msg_len + (size_t) len > conn->msg_cap)
+        {
+          /* double the capacity: a message sent as many tiny fragments must
+             cost O(n) copying, not O(n^2) (msg_len + len <= max, checked above) */
+          size_t cap = (conn->msg_cap > 0) ? 2 * conn->msg_cap : 4096;
+          uint8_t *grown;
 
-        if (NULL == grown) { ret = MHD_WS_CLOSE_INTERNAL_ERROR; break; }
-        conn->msg = grown;
+          if (cap < conn->msg_len + (size_t) len)
+            cap = conn->msg_len + (size_t) len;
+          if (cap > max)
+            cap = max;
+          grown = realloc (conn->msg, cap);
+          if (NULL == grown) { ret = MHD_WS_CLOSE_INTERNAL_ERROR; break; }
+          conn->msg = grown;
+          conn->msg_cap = cap;
+        }
         memcpy (conn->msg + conn->msg_len, p, (size_t) len);
         conn->msg_len += (size_t) len;
       }
@@ -598,7 +610,7 @@ process_input (struct mhd_ws_conn *conn)
                         data_len);
     free (conn->msg);
     conn->msg = NULL;
-    conn->msg_len = 0;
+    conn->msg_len = conn->msg_cap = 0;
     conn->msg_op = 0;
   }
   if (off > 0)
