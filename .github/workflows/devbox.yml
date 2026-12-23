@@ -65,13 +65,16 @@ jobs:
       - name: build
         run: |
           devbox run -- cmake -S . -B build -DMHD_WS_HTTPS=ON
-          devbox run -- cmake --build build -j --target main
+          devbox run -- cmake --build build -j --target main ws_load
 
       - name: run autobahn fuzzingclient (ws://)
         run: devbox run -- tests/autobahn/run.sh build
 
       - name: run autobahn fuzzingclient (wss://)
         run: devbox run -- tests/autobahn/run.sh build tls
+
+      - name: load test (4000 connections, 50 round trips each)
+        run: devbox run -- tests/load/run.sh build 4000 50 1024
 
       - name: upload report
         if: always()
@@ -81,4 +84,35 @@ jobs:
           path: |
             build/autobahn
             build/autobahn-tls
+          if-no-files-found: ignore
+
+  fuzz:
+    name: fuzz frame parser
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04   # clang with libFuzzer from the distribution
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install clang
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clang cmake make pkg-config ca-certificates
+
+      - name: build
+        run: |
+          cmake -S . -B build-fuzz -DCMAKE_C_COMPILER=clang -DMHD_WS_FUZZ=ON
+          cmake --build build-fuzz -j --target fuzz_frames
+
+      - name: fuzz for 2 minutes
+        run: |
+          mkdir -p build-fuzz/corpus
+          cd build-fuzz
+          ./fuzz_frames -max_total_time=120 -print_final_stats=1 corpus ../tests/fuzz/corpus
+
+      - name: upload crash
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash
+          path: build-fuzz/crash-*
           if-no-files-found: ignore

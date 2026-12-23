@@ -105,6 +105,14 @@ tests/autobahn/run.sh build tls   # wss://, needs -DMHD_WS_HTTPS=ON; report in b
 
 All 301 cases pass, over both `ws://` and `wss://`. Cases 12 and 13 (permessage-deflate) are skipped, because compression is not supported.
 
+The frame parser is fuzzed with libFuzzer, AddressSanitizer and UndefinedBehaviorSanitizer (clang on Linux; CI runs
+it for 2 minutes on every push): see [`tests/fuzz/README.md`](tests/fuzz/README.md).
+
+`tests/load/run.sh build [CONNECTIONS [MESSAGES [SIZE]]]` runs the example echo server against `ws_load`, which opens
+the connections at once and checks every echo. On Linux (18 cores, one I/O thread), 1000 connections do about
+250,000 round trips of 1 KiB per second, and 10,000 connections open in about a second and do about 150,000
+small round trips per second. CI runs 4000 connections.
+
 ### Install
 
 `mhd_ws` installs as a static (default) or shared library with a pkg-config file and a CMake package. Build it
@@ -165,6 +173,30 @@ int main (void)
 }
 ```
 
+### Check the Origin
+
+Browsers let any web page open a WebSocket to any server, and send the user's cookies with it. If your server
+trusts those cookies, a malicious page can act as the user (cross-site WebSocket hijacking). The library does not
+check the `Origin` header, because only the application knows which pages may connect. Check it in the access
+handler before `mhd_ws_upgrade`, and refuse the others (403). The example server accepts only pages served by
+itself; clients other than browsers send no `Origin`:
+
+```c
+const char *origin = MHD_lookup_connection_value (c, MHD_HEADER_KIND, MHD_HTTP_HEADER_ORIGIN);
+const char *host = MHD_lookup_connection_value (c, MHD_HEADER_KIND, MHD_HTTP_HEADER_HOST);
+const char *sep = (NULL != origin) ? strstr (origin, "://") : NULL;
+
+if ( (NULL != origin) &&
+     ( (NULL == sep) || (NULL == host) || (0 != strcasecmp (sep + 3, host)) ) )
+  return forbidden (c);                         /* another site's page */
+return mhd_ws_upgrade (ws, c);
+```
+
+WebSocket connections count against libmicrohttpd's `MHD_OPTION_CONNECTION_LIMIT` until they close. Its default
+is about 1000 (`FD_SETSIZE`): beyond that, new clients wait in the listen queue and time out. Set it to the number
+of clients you expect (and raise the process's open-file limit to match); `MHD_OPTION_PER_IP_CONNECTION_LIMIT`
+bounds what one address can take.
+
 ### Per-connection data
 
 The callbacks are set once per server. Per-connection data is libmicrohttpd's own `req_cls`: whatever the access
@@ -187,11 +219,12 @@ Limits are set per server with `struct mhd_ws_options`. Zero-initialize it; ever
 | `close_timeout_ms` | 5000 | Time the client has to answer the server's Close; also the shutdown grace period |
 | `send_timeout_ms` | 30000 | A queued write that makes no progress for this long drops the connection |
 | `on_queue_full` | `MHD_WS_QUEUE_FULL_CLOSE` | `CLOSE` drops a client whose queue is full; `REJECT` drops only the message (the send returns -1) |
+| `idle_timeout_ms` | 30000 | With no input for this long, the server sends a Ping; with still nothing for as long again, it drops the connection |
 
 ```c
 struct mhd_ws_options opt = { .max_queue_bytes = 1024 * 1024,
                               .on_queue_full = MHD_WS_QUEUE_FULL_REJECT };
-ws = mhd_ws_server_create (&opt);
+ws = mhd_ws_server_create (&on_message, NULL, NULL, &opt);
 ```
 
 A producer that can send faster than clients read should pace itself with `mhd_ws_queued_bytes (conn)`, which

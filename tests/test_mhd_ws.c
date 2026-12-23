@@ -33,7 +33,12 @@ static const struct mhd_ws_options reject_opts = {
   .send_timeout_ms = 1000,
   .on_queue_full = MHD_WS_QUEUE_FULL_REJECT,
 };
-static uint16_t port, main_port, reject_port;
+/* third server: short idle timeout */
+static struct mhd_ws_server *ws_idle;
+static const struct mhd_ws_options idle_opts = {
+  .idle_timeout_ms = 300,
+};
+static uint16_t port, main_port, reject_port, idle_port, limit_port;
 static struct mhd_ws_conn *last_me; /* connection that last sent "me" */
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int closed_count;
@@ -341,8 +346,10 @@ closed_now (void)
 }
 
 
+#define wait_closed(expected) wait_closed_at (expected, __LINE__)
+
 static void
-wait_closed (int expected)
+wait_closed_at (int expected, int line)
 {
   int i, c = 0;
 
@@ -355,6 +362,9 @@ wait_closed (int expected)
       break;
     usleep (10000);
   }
+  if (c != expected)
+    fprintf (stderr, "line %d: %d connections closed, expected %d\n",
+             line, c, expected);
   CHECK (c == expected);
 }
 
@@ -608,6 +618,94 @@ test_close_timeout (void)
 }
 
 
+/* Idle: a silent client gets a Ping, then is dropped; one that answers stays. */
+static void
+test_idle_timeout (void)
+{
+  uint8_t buf[16];
+  size_t n;
+  int s, before = closed_now ();
+  long t0;
+
+  port = idle_port;
+  /* silent: Ping after ~300 ms, dropped ~300 ms later */
+  s = open_ws ();
+  t0 = now_us ();
+  CHECK (9 == recv_frame (s, buf, &n));
+  CHECK (now_us () - t0 >= 200000);
+  wait_closed (before + 1);
+  CHECK (now_us () - t0 < 2000000);
+  CHECK (0 >= recv (s, buf, sizeof (buf), 0));
+  close (s);
+
+  /* answers each Ping: still open after several idle periods */
+  s = open_ws ();
+  t0 = now_us ();
+  while (now_us () - t0 < 1200000)
+  {
+    if (9 != recv_frame (s, buf, &n))
+      break;
+    send_frame (s, 1, 0xA, buf, n);
+  }
+  CHECK (now_us () - t0 >= 1200000);
+  CHECK (closed_now () == before + 1);
+  send_frame (s, 1, 1, "x", 1); /* and it still echoes */
+  CHECK (1 == recv_frame (s, buf, &n));
+  send_frame (s, 1, 8, "\x03\xE8", 2);
+  CHECK (1000 == expect_close (s));
+  close (s);
+  wait_closed (before + 2);
+  port = main_port;
+}
+
+
+/* MHD_OPTION_CONNECTION_LIMIT counts open WebSockets until they close: a
+   client over the limit is not served until one closes. (libmicrohttpd then
+   either leaves it in the listen queue, served once a slot frees, as with
+   epoll on Linux, or accepts and closes it at once, as with poll on macOS.) */
+static void
+test_connection_limit (void)
+{
+  char resp[1024];
+  struct timeval short_wait = { 0, 500000 }, long_wait = { 10, 0 };
+  size_t n = 0;
+  int s1, s2, s3, s4, before = closed_now ();
+
+  port = limit_port; /* a daemon with a limit of 2 */
+  s1 = open_ws ();
+  s2 = open_ws ();
+  s3 = dial_rcvbuf (0);
+  setsockopt (s3, SOL_SOCKET, SO_RCVTIMEO, &short_wait, sizeof (short_wait));
+  handshake (s3, "13", resp, sizeof (resp));
+  CHECK (0 != strncmp (resp, "HTTP/1.1 101", 12)); /* not served: 2 are open */
+  send_frame (s1, 1, 8, "\x03\xE8", 2);
+  CHECK (1000 == expect_close (s1));
+  close (s1);
+  wait_closed (before + 1);
+  /* a slot is free: the waiting client gets it, or a new one does */
+  setsockopt (s3, SOL_SOCKET, SO_RCVTIMEO, &long_wait, sizeof (long_wait));
+  while ( (n + 1 < sizeof (resp)) && (0 == get (s3, resp + n, 1)) )
+  {
+    n++;
+    if ( (n >= 4) && (0 == memcmp (resp + n - 4, "\r\n\r\n", 4)) )
+      break;
+  }
+  if ( (n >= 12) && (0 == strncmp (resp, "HTTP/1.1 101", 12)) )
+    s4 = s3;
+  else
+  {
+    close (s3);
+    s4 = open_ws ();
+  }
+  send_frame (s4, 1, 1, "ok", 2);
+  CHECK (1 == recv_frame (s4, (uint8_t *) resp, &n));
+  close (s2);
+  close (s4);
+  wait_closed (before + 3);
+  port = main_port;
+}
+
+
 /* REJECT policy: a full queue fails the send but keeps the connection. */
 static void
 test_reject_keeps_connection (void)
@@ -749,7 +847,7 @@ test_destroy_closes_open_connections (struct MHD_Daemon *d)
 int
 main (void)
 {
-  struct MHD_Daemon *d, *d_reject;
+  struct MHD_Daemon *d, *d_reject, *d_idle, *d_limit;
   const struct mhd_ws_options bad = { .on_queue_full = 42 };
   int expected_closed;
   const unsigned int flags = MHD_ALLOW_UPGRADE | MHD_USE_AUTO
@@ -760,19 +858,30 @@ main (void)
   CHECK (NULL == mhd_ws_server_create (NULL, NULL, NULL, NULL));
   ws = mhd_ws_server_create (&on_message, &on_close, NULL, &ws_opts);
   ws_reject = mhd_ws_server_create (&on_message, &on_close, NULL, &reject_opts);
+  ws_idle = mhd_ws_server_create (&on_message, &on_close, NULL, &idle_opts);
   d = MHD_start_daemon (flags, 0, NULL, NULL, &handler, &ws,
                         MHD_OPTION_NOTIFY_COMPLETED, &completed, NULL,
                         MHD_OPTION_END);
   d_reject = MHD_start_daemon (flags, 0, NULL, NULL, &handler, &ws_reject,
                                MHD_OPTION_NOTIFY_COMPLETED, &completed, NULL,
                                MHD_OPTION_END);
-  if ( (NULL == ws) || (NULL == ws_reject) || (NULL == d) || (NULL == d_reject) )
+  d_limit = MHD_start_daemon (flags, 0, NULL, NULL, &handler, &ws_reject,
+                              MHD_OPTION_NOTIFY_COMPLETED, &completed, NULL,
+                              MHD_OPTION_CONNECTION_LIMIT, 2u,
+                              MHD_OPTION_END);
+  d_idle = MHD_start_daemon (flags, 0, NULL, NULL, &handler, &ws_idle,
+                             MHD_OPTION_NOTIFY_COMPLETED, &completed, NULL,
+                             MHD_OPTION_END);
+  if ( (NULL == ws) || (NULL == ws_reject) || (NULL == d) || (NULL == d_reject) ||
+       (NULL == ws_idle) || (NULL == d_idle) || (NULL == d_limit) )
   {
     fprintf (stderr, "setup failed\n");
     return 2;
   }
   main_port = MHD_get_daemon_info (d, MHD_DAEMON_INFO_BIND_PORT)->port;
   reject_port = MHD_get_daemon_info (d_reject, MHD_DAEMON_INFO_BIND_PORT)->port;
+  idle_port = MHD_get_daemon_info (d_idle, MHD_DAEMON_INFO_BIND_PORT)->port;
+  limit_port = MHD_get_daemon_info (d_limit, MHD_DAEMON_INFO_BIND_PORT)->port;
   port = main_port;
 
   test_handshake_accept_key ();
@@ -789,11 +898,17 @@ main (void)
   test_queue_cap_after_big_message ();
   test_close_timeout ();
   test_reject_keeps_connection ();
+  test_idle_timeout ();
+  test_connection_limit ();
   test_abandoned_handshakes ();
   test_destroy_closes_open_connections (d);
   mhd_ws_server_shutdown (ws_reject);
   MHD_stop_daemon (d_reject);
+  MHD_stop_daemon (d_limit);
   mhd_ws_server_destroy (ws_reject);
+  mhd_ws_server_shutdown (ws_idle);
+  MHD_stop_daemon (d_idle);
+  mhd_ws_server_destroy (ws_idle);
   /* every per-request req_cls was handed back to the application */
   CHECK (req_allocs > 0);
   CHECK (req_allocs == req_frees);

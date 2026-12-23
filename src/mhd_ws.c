@@ -45,6 +45,7 @@
 #define DEFAULT_MAX_QUEUE (4u * 1024 * 1024)
 #define DEFAULT_CLOSE_TIMEOUT_MS 5000
 #define DEFAULT_SEND_TIMEOUT_MS 30000
+#define DEFAULT_IDLE_TIMEOUT_MS 30000
 /* bytes read per recv(); at most READ_ROUNDS reads per connection per loop */
 #define READ_CHUNK 4096
 #define READ_ROUNDS 16
@@ -95,6 +96,8 @@ struct mhd_ws_conn
   bool lingering;         /* closing handshake done: waiting for EOF */
   bool relayed;           /* MHD's TLS socketpair, not the client's TCP socket */
   uint64_t deadline;      /* closing/linger deadline (ms), 0 = none */
+  uint64_t last_rx;       /* when input last arrived (ms) */
+  bool ping_sent;         /* idle: our Ping is out, any input clears it */
 
   /* guarded by ws->lock */
   struct qnode *qhead, *qtail;
@@ -739,6 +742,24 @@ update_state_locked (struct mhd_ws_conn *conn, uint64_t now)
     return false; /* client stopped reading */
   if (conn->ws->stopping && (now >= conn->ws->stop_deadline))
     return false;
+  if (! conn->close_queued)
+  {
+    /* idle: Ping after idle_timeout_ms without input; still silent after
+       as long again, the client is gone (or ignores us): drop it */
+    if (now >= conn->last_rx + 2 * (uint64_t) opt->idle_timeout_ms)
+      return false;
+    if ( (! conn->ping_sent) && (now >= conn->last_rx + opt->idle_timeout_ms) )
+    {
+      struct frame *ping = frame_new (OP_PING, NULL, 0);
+
+      if (NULL != ping)
+      {
+        (void) enqueue_locked (conn, ping);
+        frame_unref (ping);
+      }
+      conn->ping_sent = true;
+    }
+  }
   if (! conn->close_written)
     return true;
   if (conn->hard_close)
@@ -839,6 +860,14 @@ io_thread (void *arg)
       fds[n].revents = 0;
       if ( (0 != c->deadline) && (c->deadline < next) )
         next = c->deadline;
+      if (! c->close_queued)
+      {
+        uint64_t idle = c->last_rx + (c->ping_sent ? 2 : 1)
+                        * (uint64_t) ws->opt.idle_timeout_ms;
+
+        if (idle < next)
+          next = idle;
+      }
       if (c->dead || c->fresh)
         next = now;
       conns[n++] = c;
@@ -878,6 +907,11 @@ io_thread (void *arg)
         c->fresh = false;
         if (c->rlen > 0)
           consume (c);
+      }
+      if (0 != (fds[i].revents & POLLIN))
+      {
+        c->last_rx = now;
+        c->ping_sent = false;
       }
       if (0 != (fds[i].revents & (POLLIN | POLLHUP | POLLERR)))
         alive = handle_readable (c);
@@ -959,6 +993,7 @@ on_upgraded (void *cls,
     conn->urh = urh;
     conn->req_cls = req_cls;
     conn->relayed = ! is_tcp (sock);
+    conn->last_rx = now_ms ();
     if (extra_in_size > 0)
     {
       /* bytes MHD read past the request: parsed first, as if just received */
@@ -1097,6 +1132,8 @@ mhd_ws_server_create (mhd_ws_message_cb on_message,
     ws->opt.close_timeout_ms = DEFAULT_CLOSE_TIMEOUT_MS;
   if (0 == ws->opt.send_timeout_ms)
     ws->opt.send_timeout_ms = DEFAULT_SEND_TIMEOUT_MS;
+  if (0 == ws->opt.idle_timeout_ms)
+    ws->opt.idle_timeout_ms = DEFAULT_IDLE_TIMEOUT_MS;
   if (0 != make_pipe_nonblocking (ws->wake))
   {
     free (ws);
