@@ -104,6 +104,11 @@ struct mhd_ws_options
   unsigned int send_timeout_ms;
   /** Policy when a frame does not fit in the queue. Default CLOSE. */
   enum mhd_ws_queue_full on_queue_full;
+  /** With no input from a client for this long, the server sends a Ping;
+      still nothing for as long again (no Pong, no data), the connection is
+      dropped. Catches dead peers and clients that connect and stay silent.
+      Default 30000 ms. */
+  unsigned int idle_timeout_ms;
 };
 
 /** Registry of the open WebSocket connections (used for broadcast and shutdown). */
@@ -181,6 +186,8 @@ mhd_ws_is_upgrade_request (struct MHD_Connection *connection,
  * "426 Upgrade Required" when the handshake is invalid or the version is not 13,
  * or "503 Service Unavailable" after mhd_ws_server_shutdown().
  * The value the access handler leaves in *req_cls becomes the connection's req_cls.
+ * It does not check the Origin header: to stop other sites' pages from
+ * connecting with the user's cookies, check it before calling this.
  */
 MHD_WS_API enum MHD_Result
 mhd_ws_upgrade (struct mhd_ws_server *ws,

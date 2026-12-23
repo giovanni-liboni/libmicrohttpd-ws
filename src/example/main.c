@@ -14,11 +14,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #define DEFAULT_DOCUMENT "ws_echo.html"
 #define NOT_FOUND_PAGE "<html><body>File not found</body></html>"
+#define FORBIDDEN_PAGE "<html><body>Forbidden</body></html>"
+/* libmicrohttpd's default is FD_SETSIZE (about 1000); WebSockets count too */
+#define MAX_CONNECTIONS 10000u
 
 static char www_root[PATH_MAX];
 static struct mhd_ws_server *ws;
@@ -55,18 +59,43 @@ echo (void *cls, struct mhd_ws_conn *conn, void *req_cls, enum mhd_ws_type type,
 
 
 static enum MHD_Result
-not_found (struct MHD_Connection *connection)
+error_page (struct MHD_Connection *connection, unsigned int status, const char *page)
 {
-  struct MHD_Response *r =
-    MHD_create_response_from_buffer_static (strlen (NOT_FOUND_PAGE), NOT_FOUND_PAGE);
+  struct MHD_Response *r = MHD_create_response_from_buffer_static (strlen (page), page);
   enum MHD_Result ret;
 
   if (NULL == r)
     return MHD_NO;
   MHD_add_response_header (r, MHD_HTTP_HEADER_CONTENT_TYPE, "text/html");
-  ret = MHD_queue_response (connection, MHD_HTTP_NOT_FOUND, r);
+  ret = MHD_queue_response (connection, status, r);
   MHD_destroy_response (r);
   return ret;
+}
+
+
+static enum MHD_Result
+not_found (struct MHD_Connection *connection)
+{
+  return error_page (connection, MHD_HTTP_NOT_FOUND, NOT_FOUND_PAGE);
+}
+
+
+/* Browsers send Origin, and let any page open a WebSocket to any server with
+   the user's cookies: accept only pages served by this server (same host and
+   port). Clients other than browsers send no Origin. */
+static bool
+same_origin (struct MHD_Connection *connection)
+{
+  const char *origin = MHD_lookup_connection_value (connection, MHD_HEADER_KIND,
+                                                    MHD_HTTP_HEADER_ORIGIN);
+  const char *host = MHD_lookup_connection_value (connection, MHD_HEADER_KIND,
+                                                  MHD_HTTP_HEADER_HOST);
+  const char *sep;
+
+  if (NULL == origin)
+    return true;
+  sep = strstr (origin, "://");
+  return (NULL != sep) && (NULL != host) && (0 == strcasecmp (sep + 3, host));
 }
 
 
@@ -145,7 +174,11 @@ handle_request (void *cls, struct MHD_Connection *connection,
   (void) req_cls;
 
   if (mhd_ws_is_upgrade_request (connection, method))
+  {
+    if (! same_origin (connection))
+      return error_page (connection, MHD_HTTP_FORBIDDEN, FORBIDDEN_PAGE);
     return mhd_ws_upgrade (ws, connection);
+  }
   if ( (0 != strcmp (method, MHD_HTTP_METHOD_GET)) &&
        (0 != strcmp (method, MHD_HTTP_METHOD_HEAD)) )
     return MHD_NO;
@@ -191,10 +224,13 @@ main (int argc, char *const *argv)
                                &handle_request, NULL,
                                MHD_OPTION_HTTPS_MEM_CERT, cert,
                                MHD_OPTION_HTTPS_MEM_KEY, key,
+                               MHD_OPTION_CONNECTION_LIMIT, MAX_CONNECTIONS,
                                MHD_OPTION_END);
   else
     daemon = MHD_start_daemon (flags, (uint16_t) atoi (argv[1]), NULL, NULL,
-                               &handle_request, NULL, MHD_OPTION_END);
+                               &handle_request, NULL,
+                               MHD_OPTION_CONNECTION_LIMIT, MAX_CONNECTIONS,
+                               MHD_OPTION_END);
   if (NULL == daemon)
   {
     fprintf (stderr, "cannot start the daemon on port %s\n", argv[1]);
