@@ -18,11 +18,13 @@ port=9001
 image=crossbario/autobahn-testsuite:25.10.1@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074
 
 rm -rf "$out" && mkdir -p "$out"
-# the example stops when stdin closes: keep it open until we kill it
-tail -f /dev/null | "$build/src/example/main" "$port" "$root/src/example/www" ${tls_args[@]+"${tls_args[@]}"} \
-  > "$out/server.log" 2>&1 &
+# the example stops when stdin closes: hold a FIFO open, close it at exit
+fifo=$(mktemp -u) && mkfifo "$fifo"
+"$build/src/example/main" "$port" "$root/src/example/www" ${tls_args[@]+"${tls_args[@]}"} \
+  < "$fifo" > "$out/server.log" 2>&1 &
 server=$!
-trap 'kill $server 2>/dev/null || true' EXIT
+exec 3> "$fifo" && rm -f "$fifo"
+trap 'exec 3>&-; wait $server 2>/dev/null || true' EXIT
 sleep 1
 
 if [ "$(uname)" = Linux ]; then
