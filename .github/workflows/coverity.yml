@@ -1,0 +1,54 @@
+name: coverity
+
+# Coverity Scan limits builds per week: run weekly, or by hand.
+# Needs the project registered at scan.coverity.com and two repository secrets:
+# COVERITY_SCAN_TOKEN (the project's token) and COVERITY_SCAN_EMAIL (for the result mail).
+on:
+  schedule:
+    - cron: '23 5 * * 0'
+  workflow_dispatch:
+
+env:
+  PROJECT: giovanni-liboni/libmicrohttpd-ws
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    env:
+      TOKEN: ${{ secrets.COVERITY_SCAN_TOKEN }}
+      EMAIL: ${{ secrets.COVERITY_SCAN_EMAIL }}
+    steps:
+      - name: check the token
+        id: token
+        run: |
+          if [ -n "$TOKEN" ] && [ -n "$EMAIL" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::COVERITY_SCAN_TOKEN or COVERITY_SCAN_EMAIL is not set: skipping"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.token.outputs.ok
+
+      - name: download the Coverity tools
+        if: steps.token.outputs.ok
+        run: |
+          curl -sSf https://scan.coverity.com/download/cxx/linux64 \
+            --form-string token="$TOKEN" --form-string project="$PROJECT" -o cov.tgz
+          mkdir cov && tar xzf cov.tgz --strip-components=1 -C cov
+
+      - name: build under cov-build
+        if: steps.token.outputs.ok
+        run: |
+          cmake -S . -B build
+          cmake --build build --target libmicrohttpd_build   # not analysed
+          cov/bin/cov-build --dir cov-int cmake --build build -j
+
+      - name: upload
+        if: steps.token.outputs.ok
+        run: |
+          tar czf cov-int.tgz cov-int
+          curl -sSf --form-string token="$TOKEN" --form-string email="$EMAIL" \
+            --form file=@cov-int.tgz --form-string version="$GITHUB_SHA" \
+            --form-string description="$GITHUB_REF_NAME" \
+            "https://scan.coverity.com/builds?project=${PROJECT//\//%2F}"

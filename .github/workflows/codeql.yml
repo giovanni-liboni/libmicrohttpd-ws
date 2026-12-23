@@ -1,0 +1,35 @@
+name: codeql
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  schedule:
+    - cron: '41 4 * * 1'
+
+jobs:
+  analyze:
+    name: analyze (c-cpp)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # before init, so the bundled libmicrohttpd is built but not analysed
+      - name: build libmicrohttpd
+        run: |
+          cmake -S . -B build
+          cmake --build build --target libmicrohttpd_build
+
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: c-cpp
+          build-mode: manual
+          queries: security-and-quality
+
+      - name: build
+        run: cmake --build build -j
+
+      - uses: github/codeql-action/analyze@v4
