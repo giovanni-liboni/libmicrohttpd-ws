@@ -215,7 +215,7 @@ Limits are set per server with `struct mhd_ws_options`. Zero-initialize it; ever
 | Field | Default | Meaning |
 |---|---|---|
 | `max_message_size` | 16 MiB | Largest message accepted from a client; bigger closes with 1009 |
-| `max_queue_bytes` | 4 MiB | Bytes that may wait in one connection's send queue |
+| `max_queue_bytes` | 4 MiB | Bytes that may wait in one connection's send queue (each frame also counts a fixed overhead, 64 bytes on 64-bit systems) |
 | `close_timeout_ms` | 5000 | Time the client has to answer the server's Close; also the shutdown grace period |
 | `send_timeout_ms` | 30000 | A queued write that makes no progress for this long drops the connection |
 | `on_queue_full` | `MHD_WS_QUEUE_FULL_CLOSE` | `CLOSE` drops a client whose queue is full; `REJECT` drops only the message (the send returns -1) |

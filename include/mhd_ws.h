@@ -92,8 +92,10 @@ struct mhd_ws_options
       with 1009. Default 16 MiB. */
   size_t max_message_size;
   /** Bytes that may wait in one connection's send queue, including the frame
-      being written. A single bigger message is still accepted into an empty
-      queue. Default 4 MiB. */
+      being written. Each frame counts its size on the wire plus a fixed
+      overhead for its bookkeeping (64 bytes on 64-bit systems), so many tiny
+      frames cannot hold far more memory than this. A single bigger message is
+      still accepted into an empty queue. Default 4 MiB. */
   size_t max_queue_bytes;
   /** After the server's Close is written: how long the client has to answer;
       also how long to wait for EOF afterwards, and the grace period of
@@ -218,7 +220,8 @@ mhd_ws_broadcast (struct mhd_ws_server *ws,
                   size_t len);
 
 /**
- * Bytes queued for @a conn and not written yet (like a browser's bufferedAmount).
+ * Bytes queued for @a conn and not written yet (like a browser's bufferedAmount),
+ * counted as for max_queue_bytes: each frame with its overhead.
  * Use it for backpressure: stop producing for a connection while it is high.
  * Thread-safe.
  */

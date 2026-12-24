@@ -101,7 +101,7 @@ struct mhd_ws_conn
 
   /* guarded by ws->lock */
   struct qnode *qhead, *qtail;
-  size_t queued_bytes;    /* all queued frames, including the one being written */
+  size_t queued_bytes;    /* frame_cost of all queued frames, including the one being written */
   size_t wr_off;          /* bytes of qhead already written */
   uint64_t last_progress; /* last write progress, or when the queue became non-empty */
   bool close_queued;      /* a Close is queued or written: nothing else is accepted */
@@ -124,6 +124,19 @@ struct qnode
   struct qnode *next;
   struct frame *frame;
 };
+
+/* Memory one queued frame costs beyond its bytes: the node, the frame header,
+   and about one allocator header for each. Charged to max_queue_bytes, so that
+   many tiny frames (Pongs to a flood of empty Pings) cannot hold far more heap
+   than the limit says. */
+#define FRAME_OVERHEAD (sizeof (struct qnode) + sizeof (struct frame) + 2 * 16)
+
+/* What a queued frame counts against max_queue_bytes. */
+static size_t
+frame_cost (const struct frame *f)
+{
+  return f->len + FRAME_OVERHEAD;
+}
 
 
 
@@ -234,7 +247,7 @@ frame_new (int op, const void *data, size_t len)
   size_t hl = (len <= 125) ? 2 : (len <= 0xFFFF) ? 4 : 10;
   int i;
 
-  if (len > SIZE_MAX - sizeof (*f) - hl)
+  if (len > SIZE_MAX - FRAME_OVERHEAD - hl) /* frame_cost must not overflow */
     return NULL;
   f = malloc (sizeof (*f) + hl + len);
   if (NULL == f)
@@ -317,7 +330,7 @@ discard_queue_locked (struct mhd_ws_conn *conn, bool keep_partial)
   }
   conn->qhead = keep;
   conn->qtail = keep;
-  conn->queued_bytes = (NULL != keep) ? keep->frame->len : 0;
+  conn->queued_bytes = (NULL != keep) ? frame_cost (keep->frame) : 0;
   if (NULL == keep)
     conn->wr_off = 0;
 }
@@ -347,12 +360,13 @@ enqueue_locked (struct mhd_ws_conn *conn, struct frame *f)
   struct qnode *n;
   size_t pending = conn->queued_bytes;
   const size_t cap = conn->ws->opt.max_queue_bytes;
+  const size_t cost = frame_cost (f);
 
   if (conn->close_queued || conn->dead)
     return -1;
   /* no subtraction from the cap: pending may already exceed it (one big message) */
   if ( (OP_CLOSE != f->op) && (pending > 0) &&
-       ( (pending >= cap) || (f->len > cap - pending) ) )
+       ( (pending >= cap) || (cost > cap - pending) ) )
   {
     if (MHD_WS_QUEUE_FULL_CLOSE == conn->ws->opt.on_queue_full)
       kill_locked (conn);
@@ -372,7 +386,7 @@ enqueue_locked (struct mhd_ws_conn *conn, struct frame *f)
     conn->last_progress = now_ms (); /* the write-stall clock starts now */
   }
   conn->qtail = n;
-  conn->queued_bytes += f->len;
+  conn->queued_bytes += cost;
   if (OP_CLOSE == f->op)
     conn->close_queued = true;
   wake_locked (conn->ws);
@@ -729,7 +743,7 @@ flush_locked (struct mhd_ws_conn *conn, uint64_t now)
     conn->qhead = n->next;
     if (NULL == conn->qhead)
       conn->qtail = NULL;
-    conn->queued_bytes -= f->len;
+    conn->queued_bytes -= frame_cost (f);
     conn->wr_off = 0;
     if (OP_CLOSE == f->op)
       conn->close_written = true;
