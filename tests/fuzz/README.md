@@ -16,4 +16,5 @@ build-fuzz/fuzz_frames -max_total_time=300 build-fuzz/corpus tests/fuzz/corpus
 
 New interesting inputs go to `build-fuzz/corpus`; `tests/fuzz/corpus` holds the seeds (a few valid
 streams). A crash is saved as `crash-*`: rerun it with `build-fuzz/fuzz_frames crash-...`.
-CI runs it for 2 minutes on every push.
+CI runs it for 2 minutes on every push, and for an hour a day per sanitizer with ClusterFuzzLite
+(`.clusterfuzzlite/`, the same build files OSS-Fuzz uses).
