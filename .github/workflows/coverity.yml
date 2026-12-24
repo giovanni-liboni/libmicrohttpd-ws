@@ -27,7 +27,7 @@ jobs:
             echo "::notice::COVERITY_SCAN_TOKEN or COVERITY_SCAN_EMAIL is not set: skipping"
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: steps.token.outputs.ok
 
       - name: download the Coverity tools

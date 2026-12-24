@@ -15,7 +15,7 @@ jobs:
       contents: read
       security-events: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # before init, so the bundled libmicrohttpd is built but not analysed
       - name: build libmicrohttpd
