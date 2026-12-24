@@ -6,10 +6,8 @@ Only the latest `master` gets security fixes until the first release.
 
 ## Reporting a vulnerability
 
-Please report privately, not in a public issue:
-
-- on GitHub: **Security → Report a vulnerability** in this repository, or
-- by email to https://github.com/giovanni-liboni.
+Please report privately, not in a public issue: on GitHub, **Security → Report a vulnerability**
+in this repository.
 
 Include the version (commit), what an attacker can do, and a reproducer if you have one (a byte
 stream for the frame parser is ideal: see `tests/fuzz/`). You will get an answer within a week;
