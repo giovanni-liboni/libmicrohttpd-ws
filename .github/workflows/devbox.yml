@@ -14,7 +14,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: install devbox
         uses: jetify-com/devbox-install-action@v0.15.0
@@ -55,7 +55,7 @@ jobs:
     name: autobahn testsuite
     runs-on: ubuntu-latest   # Docker is not available on the macOS runners
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: install devbox
         uses: jetify-com/devbox-install-action@v0.15.0
@@ -78,7 +78,7 @@ jobs:
 
       - name: upload report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: autobahn-report
           path: |
@@ -91,7 +91,7 @@ jobs:
     runs-on: ubuntu-latest
     container: ubuntu:24.04   # clang with libFuzzer from the distribution
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: install clang
         run: |
@@ -111,7 +111,7 @@ jobs:
 
       - name: upload failing input
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-failure
           path: |
